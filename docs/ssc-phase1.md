@@ -54,19 +54,13 @@ flowchart TD
 ```sql
 CREATE TYPE order_status AS ENUM ('PENDING', 'PAID', 'EXPIRED', 'CANCELLED');
 
-CREATE TABLE categories (
-    id   SERIAL PRIMARY KEY,
-    name VARCHAR(100) NOT NULL UNIQUE            -- e.g. 'Beverages', 'Snacks'
-);
-
 CREATE TABLE products (
-    barcode     VARCHAR(64) PRIMARY KEY,
-    category_id INT REFERENCES categories(id) ON DELETE SET NULL,
-    name        VARCHAR(255) NOT NULL,
-    price       INT NOT NULL CHECK (price >= 0),  -- Integer VND
-    stock       INT NOT NULL DEFAULT 0,           -- Allowed < 0 on physical sale
-    image_url   TEXT,
-    is_active   BOOLEAN NOT NULL DEFAULT TRUE
+    barcode   VARCHAR(64) PRIMARY KEY,
+    name      VARCHAR(255) NOT NULL,
+    price     INT NOT NULL CHECK (price >= 0),  -- Integer VND
+    stock     INT NOT NULL DEFAULT 0,           -- Allowed < 0 on physical sale
+    image_url TEXT,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE
 );
 
 CREATE TABLE carts (
@@ -113,7 +107,6 @@ CREATE TABLE payment_transactions (
     created_at     TIMESTAMPTZ DEFAULT NOW()
 );
 
-CREATE INDEX idx_products_category_id ON products(category_id);
 CREATE INDEX idx_orders_status ON orders(status);
 CREATE INDEX idx_order_items_order_id ON order_items(order_id);
 ```
@@ -159,7 +152,7 @@ To enable parallel development with clear Git attribution and zero merge conflic
 
 | Role | Primary Ownership | Core Responsibilities | Definition of Done (DoD) |
 | :--- | :--- | :--- | :--- |
-| **1. Platform / DevOps** | Infra, Database & CI/CD | • Configure `compose.yaml` (PostgreSQL 16 + healthcheck) and `.env.example` (no hardcoded secrets).<br>• Implement SQL migrations for the 7 Phase 1 tables and `seed.sql` (sample Vietnamese products & barcodes).<br>• Set up GitHub Actions `ci.yml` (lint, type-check, test runner) and staging deployment. | `docker compose up` boots a seeded database in one command; CI runs automatically on every PR. |
+| **1. Platform / DevOps** | Infra, Database & CI/CD | • Configure `compose.yaml` (PostgreSQL 16 + healthcheck) and `.env.example` (no hardcoded secrets).<br>• Implement SQL migrations for the 6 Phase 1 tables and `seed.sql` (sample Vietnamese products & barcodes).<br>• Set up GitHub Actions `ci.yml` (lint, type-check, test runner) and staging deployment. | `docker compose up` boots a seeded database in one command; CI runs automatically on every PR. |
 | **2. Backend** | Core API & Business Logic | • Implement `/carts/*` endpoints (`POST /carts`, `POST/PATCH/DELETE /carts/{id}/items`).<br>• Implement `POST /orders/checkout` with `Idempotency-Key`, 5-min `expires_at`, and VietQR payload/deep-link generation.<br>• Implement `GET /orders/{id}/status` (lazy TTL expiry) and `POST /webhooks/payment` (HMAC verification, idempotent stock decrement, Exit QR generation). | All REST endpoints match Section 3 contracts; zero hardcoded config; server calculates all VND totals atomically. |
 | **3. Frontend (Mobile)** | Shopper Mobile App / PWA | • Build mobile-first portrait UI (`375px–430px`) with camera barcode scanner (`@zxing/browser` / `html5-qrcode`) and 500ms scan debounce.<br>• Implement audio/haptic scan feedback and Cart UI (add, edit qty, remove, abandon).<br>• Implement Payment screen (VietQR + Bank Deep Link + 2s status polling) and Exit QR receipt / TTL expired screens. | Shopper can scan an item, manage cart, trigger VietQR payment, and view the Exit QR or timeout state end-to-end on mobile. |
 | **4. QA / Test & Simulation** | Verification & Demo Harness | • Write API integration tests covering all 4 workflows (`404` unknown barcode, cart recalculation, idempotent duplicate webhooks, 5-min TTL expiry).<br>• Write E2E smoke tests for the golden checkout path.<br>• Build/verify the demo payment simulation flow (`POST /orders/{id}/pay`) and mock webhook test scripts for reliable presentations. | Automated test suite verifies all Phase 1 workflows and edge cases in CI; demo simulation works reliably offline/on campus Wi-Fi. |
