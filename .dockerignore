@@ -1,0 +1,11 @@
+.git
+.github
+.env
+.env.*
+docs
+mobile
+tests
+*.md
+node_modules
+.expo
+bin
