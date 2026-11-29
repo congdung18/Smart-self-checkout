@@ -1,6 +1,7 @@
 # Smart Self-Checkout (Phase 1: Smart Shopping) — System Specification
 
-> **Architecture**: Centralized Client-Server (Shopper Mobile App/PWA + Cloud Backend)  
+> **Architecture**: Centralized Client-Server (Shopper Mobile App + Cloud Backend)  
+> **Tech Stack**: Go (Backend) | React Native + Expo (Mobile Frontend) | PostgreSQL 16 (Database)  
 > **Base Path**: `/api/v1` | **Format**: `application/json` | **Currency**: Integer `VND`
 
 ---
@@ -162,3 +163,17 @@ To enable parallel development with clear Git attribution and zero merge conflic
 | **2. Backend** | Core API & Business Logic | • Implement `/carts/*` endpoints (`POST /carts`, `POST/PATCH/DELETE /carts/{id}/items`).<br>• Implement `POST /orders/checkout` with `Idempotency-Key`, 5-min `expires_at`, and VietQR payload/deep-link generation.<br>• Implement `GET /orders/{id}/status` (lazy TTL expiry) and `POST /webhooks/payment` (HMAC verification, idempotent stock decrement, Exit QR generation). | All REST endpoints match Section 3 contracts; zero hardcoded config; server calculates all VND totals atomically. |
 | **3. Frontend (Mobile)** | Shopper Mobile App / PWA | • Build mobile-first portrait UI (`375px–430px`) with camera barcode scanner (`@zxing/browser` / `html5-qrcode`) and 500ms scan debounce.<br>• Implement audio/haptic scan feedback and Cart UI (add, edit qty, remove, abandon).<br>• Implement Payment screen (VietQR + Bank Deep Link + 2s status polling) and Exit QR receipt / TTL expired screens. | Shopper can scan an item, manage cart, trigger VietQR payment, and view the Exit QR or timeout state end-to-end on mobile. |
 | **4. QA / Test & Simulation** | Verification & Demo Harness | • Write API integration tests covering all 4 workflows (`404` unknown barcode, cart recalculation, idempotent duplicate webhooks, 5-min TTL expiry).<br>• Write E2E smoke tests for the golden checkout path.<br>• Build/verify the demo payment simulation flow (`POST /orders/{id}/pay`) and mock webhook test scripts for reliable presentations. | Automated test suite verifies all Phase 1 workflows and edge cases in CI; demo simulation works reliably offline/on campus Wi-Fi. |
+
+---
+
+## 6. Tech Stack & Testing Strategy
+
+| Layer | Locked Technology & Libraries | Purpose |
+| :--- | :--- | :--- |
+| **Backend Server** | **Go (Golang)** (`go-chi/chi`, `jackc/pgx/v5`, `sqlc`, `goose`, `godotenv`, `caarlos0/env`, `log/slog`) | High-concurrency REST API, type-safe SQL via `sqlc`, atomic PostgreSQL transactions, offline VietQR payload generator, HMAC webhook verification. |
+| **Mobile Frontend** | **React Native + Expo (TypeScript)** (`expo-router`, `expo-camera`, `react-native-qrcode-svg`, `expo-haptics`, `expo-av`, `expo-linking`, `zustand`, `AsyncStorage`, `NativeWind`) | Cross-platform iOS/Android app with native barcode scanning, audio/haptic feedback, persistent cart state, banking deep links, and Exit QR receipt. |
+| **Database** | **PostgreSQL 16** (`postgres:16-alpine`) | ACID transactions, normalized Phase 1 schema, indexed barcode & order lookups. |
+| **Infra & Tooling** | **Docker Compose**, **`cloudflared`**, **GitHub Actions** | One-command local DB, free HTTPS tunneling for real-phone testing, and automated CI checks (`golangci-lint`, `go test`, `jest`). |
+| **Backend Testing** | **Go `testing` + `testify` + `net/http/httptest`** | Unit tests (VietQR math, VND totals) & API integration tests against PostgreSQL 16 in CI. |
+| **Frontend Testing** | **Jest + `@testing-library/react-native`** | Component & cart state unit tests, scanner debounce & error handling tests. |
+| **E2E / Flow Testing** | **Go `httptest` E2E Suite** (CI) + **Maestro** (Mobile UI) | Automated end-to-end verification of the 4 Phase 1 workflows (Scan $\rightarrow$ Checkout $\rightarrow$ Mock Pay $\rightarrow$ Exit QR). |
