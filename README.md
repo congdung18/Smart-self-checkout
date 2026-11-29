@@ -40,3 +40,25 @@ The `main` branch is protected by repository rulesets (`Protect main branch (Tea
 - **Automated AI Review Workflow**: CI automation located in [.github/workflows/ai-pr-review.yml](.github/workflows/ai-pr-review.yml) reviews incoming Pull Requests using Google Gemini.
   - **Opt-in Trigger**: To conserve API tokens, automated reviews only run when `[ai-review]` is included in the PR title or description (or when the `ai-review` label is applied).
   - **Summary & Walkthrough**: When triggered, the agent generates an approval verdict, a high-level PR summary, a file-by-file changes walkthrough, and recommendations evaluated against [AGENTS.md](AGENTS.md).
+
+
+---
+
+## Quick Start (Local Development)
+
+1. **Configure Environment**:
+   ```bash
+   cp .env.example .env
+   # Set DB_PASSWORD, DATABASE_URL, and test secrets in .env
+   ```
+
+2. **Start PostgreSQL 16** *(auto-runs schema & seed data)*:
+   ```bash
+   docker compose up -d
+   ```
+
+3. **Expose Local Go API for Real-Phone Testing (Expo Go)**:
+   ```bash
+   cloudflared tunnel --url http://localhost:8080
+   # Set EXPO_PUBLIC_API_URL in .env to the generated https:// URL + /api/v1
+   ```

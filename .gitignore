@@ -1,0 +1,21 @@
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Go backend
+bin/
+*.exe
+*.out
+coverage.out
+
+# React Native / Expo
+node_modules/
+.expo/
+dist/
+web-build/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.log

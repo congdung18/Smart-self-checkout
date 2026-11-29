@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  db-verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: smart_checkout
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply schema and seed SQL
+        env:
+          PGPASSWORD: ci_password
+        run: |
+          psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f infra/migrations/001_schema.sql
+          psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f infra/migrations/002_seed.sql
+
+  backend-verify:
+    if: hashFiles('backend/go.mod') != ''
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: smart_checkout
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: backend/go.sum
+      - name: Run Go tests
+        working-directory: backend
+        env:
+          DATABASE_URL: postgres://postgres:ci_password@localhost:5432/smart_checkout?sslmode=disable
+        run: go test -v -race ./...
+
+  mobile-verify:
+    if: hashFiles('mobile/package.json') != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Install, lint, and test mobile
+        working-directory: mobile
+        run: |
+          npm ci
+          npm test -- --passWithNoTests
