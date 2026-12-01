@@ -56,3 +56,6 @@ CREATE TABLE payment_transactions (
 
 CREATE INDEX idx_orders_status ON orders(status);
 CREATE INDEX idx_order_items_order_id ON order_items(order_id);
+CREATE INDEX idx_orders_status_expires_at ON orders(status, expires_at ASC) WHERE status = 'PENDING';
+CREATE INDEX idx_payment_transactions_order_id ON payment_transactions(order_id);
+CREATE INDEX idx_orders_cart_id ON orders(cart_id);
