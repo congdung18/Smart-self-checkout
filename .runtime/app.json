@@ -1,9 +1,0 @@
-{
-  "adminPassword": "O8-4RfQFKYCOUJNE3ffpUr0F",
-  "staffPassword": "5EGW9DlhyzFkSg0s6EHzSaV5",
-  "sessionSecret": "780933a47de244d27f821c059874c2b045195276b91aba3a1517958edf2a5550",
-  "paymentSecret": "fe867a9e30ca1997db3d221fa30fe11e55721cc211dc393a1b5add6b01ae8c50",
-  "databaseUrl": "postgresql://ssc_app:eeae5f949ad92c15e8b6e55d69931778ff7fc7ed1b3746b25f18e734a3c312d0@127.0.0.1:55432/checkout",
-  "origin": "http://127.0.0.1:5173",
-  "databaseDriver": "native"
-}
