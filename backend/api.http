@@ -1,0 +1,120 @@
+### ===================================================================
+### Smart Self-Checkout (Phase 1: Smart Shopping) - API Test Suite
+### Base URL: http://localhost:8080/api/v1
+### ===================================================================
+
+@baseUrl = http://localhost:8080/api/v1
+@cartId = CRT-demo-01
+@orderId = ORD-demo-01
+
+### -------------------------------------------------------------------
+### 0. Healthcheck
+### -------------------------------------------------------------------
+GET http://localhost:8080/health
+Accept: application/json
+
+### -------------------------------------------------------------------
+### 1. POST /carts - Khởi tạo phiên mua sắm (Tạo giỏ hàng)
+### -------------------------------------------------------------------
+# @name createCart
+POST {{baseUrl}}/carts
+Content-Type: application/json
+
+{
+  "store_id": "STORE-HCM-01"
+}
+
+### -------------------------------------------------------------------
+### 2. POST /carts/{id}/items - Quét mã vạch thêm sản phẩm vào giỏ
+### Sản phẩm mẫu: Trà Xanh Không Độ (8934588012112) - Giá: 10,000 VND
+### -------------------------------------------------------------------
+POST {{baseUrl}}/carts/{{cartId}}/items
+Content-Type: application/json
+
+{
+  "barcode": "8934588012112",
+  "quantity": 2
+}
+
+### -------------------------------------------------------------------
+### 2b. POST /carts/{id}/items - Quét thêm Snack O'Star (8934563138164)
+### Giá: 15,000 VND
+### -------------------------------------------------------------------
+POST {{baseUrl}}/carts/{{cartId}}/items
+Content-Type: application/json
+
+{
+  "barcode": "8934563138164",
+  "quantity": 1
+}
+
+### -------------------------------------------------------------------
+### 3. PATCH /carts/{id}/items/{barcode} - Cập nhật số lượng sản phẩm
+### Đổi số lượng Trà Xanh lên 3 chai
+### -------------------------------------------------------------------
+PATCH {{baseUrl}}/carts/{{cartId}}/items/8934588012112
+Content-Type: application/json
+
+{
+  "quantity": 3
+}
+
+### -------------------------------------------------------------------
+### 4. DELETE /carts/{id}/items/{barcode} - Xóa 1 sản phẩm khỏi giỏ
+### -------------------------------------------------------------------
+DELETE {{baseUrl}}/carts/{{cartId}}/items/8934563138164
+Accept: application/json
+
+### -------------------------------------------------------------------
+### 5. DELETE /carts/{id} - Khách bỏ giỏ hàng (Abandon Cart)
+### -------------------------------------------------------------------
+DELETE {{baseUrl}}/carts/{{cartId}}
+Accept: application/json
+
+### -------------------------------------------------------------------
+### 6. POST /orders/checkout - Tạo đơn hàng thanh toán VietQR (5m TTL)
+### -------------------------------------------------------------------
+# @name checkout
+POST {{baseUrl}}/orders/checkout
+Content-Type: application/json
+Idempotency-Key: idemp-req-20261128-001
+
+{
+  "cart_id": "{{cartId}}"
+}
+
+### -------------------------------------------------------------------
+### 7. GET /orders/{id}/status - Polling trạng thái đơn hàng (mỗi 2s)
+### -------------------------------------------------------------------
+GET {{baseUrl}}/orders/{{orderId}}/status
+Accept: application/json
+
+### -------------------------------------------------------------------
+### 8. POST /orders/{id}/cancel - Hủy thanh toán đơn hàng
+### -------------------------------------------------------------------
+POST {{baseUrl}}/orders/{{orderId}}/cancel
+Accept: application/json
+
+### -------------------------------------------------------------------
+### 9. POST /orders/{id}/pay - Giả lập thanh toán nhanh (Classroom Demo)
+### -------------------------------------------------------------------
+POST {{baseUrl}}/orders/{{orderId}}/pay
+Content-Type: application/json
+
+{
+  "provider": "SIMULATED"
+}
+
+### -------------------------------------------------------------------
+### 10. POST /webhooks/payment - Webhook Ngân hàng gửi callback
+### Lưu ý: Header X-Signature là mã băm HMAC-SHA256 của body với HMAC_SECRET
+### -------------------------------------------------------------------
+POST {{baseUrl}}/webhooks/payment
+Content-Type: application/json
+X-Signature: c8f31b2628461ab7ef7017c6a9e144a991f868ad912e5a40bb5fa2328109bf15
+
+{
+  "order_id": "{{orderId}}",
+  "amount": 30000,
+  "transaction_id": "TX-NAPAS-99887766"
+}

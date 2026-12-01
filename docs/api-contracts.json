@@ -1,0 +1,318 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "project": "Smart Self-Checkout",
+  "phase": "Phase 1: Smart Shopping",
+  "base_path": "/api/v1",
+  "endpoints": [
+    {
+      "name": "Khởi tạo giỏ hàng",
+      "method": "POST",
+      "path": "/api/v1/carts",
+      "description": "Shopper mở ứng dụng, khởi tạo phiên mua sắm mới",
+      "request": {
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "store_id": "STORE-HCM-01"
+        }
+      },
+      "responses": {
+        "201": {
+          "description": "Tạo giỏ hàng thành công",
+          "body": {
+            "cart_id": "CRT-9f8e7d6c",
+            "store_id": "STORE-HCM-01",
+            "status": "ACTIVE",
+            "items": [],
+            "total_amount": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "Quét mã vạch thêm sản phẩm",
+      "method": "POST",
+      "path": "/api/v1/carts/{id}/items",
+      "description": "Camera điện thoại quét barcode và gửi lên server để cộng dồn vào giỏ",
+      "request": {
+        "params": {
+          "id": "CRT-9f8e7d6c"
+        },
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "barcode": "8934588012112",
+          "quantity": 2
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Thêm sản phẩm thành công và tính lại tổng tiền",
+          "body": {
+            "cart_id": "CRT-9f8e7d6c",
+            "store_id": "STORE-HCM-01",
+            "status": "ACTIVE",
+            "items": [
+              {
+                "cart_id": "CRT-9f8e7d6c",
+                "barcode": "8934588012112",
+                "name": "Trà Xanh Không Độ 455ml",
+                "unit_price": 10000,
+                "quantity": 2,
+                "subtotal": 20000,
+                "image_url": "https://example.com/tra-xanh.jpg"
+              }
+            ],
+            "total_amount": 20000
+          }
+        },
+        "404": {
+          "description": "Mã vạch không tồn tại trong hệ thống",
+          "body": {
+            "error": "product not found"
+          }
+        }
+      }
+    },
+    {
+      "name": "Cập nhật số lượng sản phẩm",
+      "method": "PATCH",
+      "path": "/api/v1/carts/{id}/items/{barcode}",
+      "description": "Shopper bấm nút tăng (+) hoặc giảm (-) số lượng món hàng trong giỏ",
+      "request": {
+        "params": {
+          "id": "CRT-9f8e7d6c",
+          "barcode": "8934588012112"
+        },
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "quantity": 3
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Cập nhật số lượng thành công",
+          "body": {
+            "cart_id": "CRT-9f8e7d6c",
+            "store_id": "STORE-HCM-01",
+            "status": "ACTIVE",
+            "items": [
+              {
+                "cart_id": "CRT-9f8e7d6c",
+                "barcode": "8934588012112",
+                "name": "Trà Xanh Không Độ 455ml",
+                "unit_price": 10000,
+                "quantity": 3,
+                "subtotal": 30000,
+                "image_url": "https://example.com/tra-xanh.jpg"
+              }
+            ],
+            "total_amount": 30000
+          }
+        }
+      }
+    },
+    {
+      "name": "Xóa sản phẩm khỏi giỏ",
+      "method": "DELETE",
+      "path": "/api/v1/carts/{id}/items/{barcode}",
+      "description": "Shopper xóa hoàn toàn món hàng khỏi giỏ",
+      "request": {
+        "params": {
+          "id": "CRT-9f8e7d6c",
+          "barcode": "8934588012112"
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Xóa sản phẩm thành công",
+          "body": {
+            "cart_id": "CRT-9f8e7d6c",
+            "store_id": "STORE-HCM-01",
+            "status": "ACTIVE",
+            "items": [],
+            "total_amount": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "Bỏ rơi giỏ hàng",
+      "method": "DELETE",
+      "path": "/api/v1/carts/{id}",
+      "description": "Khách rời app hoặc hủy giỏ",
+      "request": {
+        "params": {
+          "id": "CRT-9f8e7d6c"
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Đổi trạng thái sang ABANDONED",
+          "body": {
+            "status": "ABANDONED"
+          }
+        }
+      }
+    },
+    {
+      "name": "Tạo đơn hàng thanh toán VietQR",
+      "method": "POST",
+      "path": "/api/v1/orders/checkout",
+      "description": "Tạo order PENDING thời hạn 5 phút, trả về ảnh VietQR và link deep-link. Không khóa tồn kho.",
+      "request": {
+        "headers": {
+          "Content-Type": "application/json",
+          "Idempotency-Key": "idemp-req-20261128-001"
+        },
+        "body": {
+          "cart_id": "CRT-9f8e7d6c"
+        }
+      },
+      "responses": {
+        "201": {
+          "description": "Khởi tạo đơn hàng thanh toán thành công",
+          "body": {
+            "order_id": "ORD-20261128-a1b2c3d4",
+            "status": "PENDING",
+            "total_amount": 30000,
+            "vietqr": {
+              "qr_url": "https://img.vietqr.io/image/970436-1234567890-compact2.png?amount=30000&addInfo=ORD-20261128-a1b2c3d4&accountName=SMART+SELF+CHECKOUT",
+              "deep_link": "vietqr://pay?bank=970436&acc=1234567890&amount=30000&memo=ORD-20261128-a1b2c3d4"
+            },
+            "expires_at": "2026-11-28T09:32:03Z"
+          }
+        },
+        "400": {
+          "description": "Giỏ hàng rỗng",
+          "body": {
+            "error": "cart is empty"
+          }
+        }
+      }
+    },
+    {
+      "name": "Polling trạng thái đơn hàng",
+      "method": "GET",
+      "path": "/api/v1/orders/{id}/status",
+      "description": "App di động gọi mỗi 2 giây để kiểm tra tiền về. Tự động chuyển EXPIRED nếu quá 5 phút.",
+      "request": {
+        "params": {
+          "id": "ORD-20261128-a1b2c3d4"
+        }
+      },
+      "responses": {
+        "200_pending": {
+          "description": "Đang chờ thanh toán",
+          "body": {
+            "order_id": "ORD-20261128-a1b2c3d4",
+            "status": "PENDING"
+          }
+        },
+        "200_paid": {
+          "description": "Đã thanh toán thành công, trả về Exit QR",
+          "body": {
+            "order_id": "ORD-20261128-a1b2c3d4",
+            "status": "PAID",
+            "receipt": {
+              "exit_qr_payload": "EXIT|ORD-20261128-a1b2c3d4|2026-11-28T09:30:15Z|a7f9b8c2d1e03456"
+            }
+          }
+        },
+        "200_expired": {
+          "description": "Đã hết hạn phiên thanh toán 5 phút",
+          "body": {
+            "order_id": "ORD-20261128-a1b2c3d4",
+            "status": "EXPIRED"
+          }
+        }
+      }
+    },
+    {
+      "name": "Hủy đơn hàng",
+      "method": "POST",
+      "path": "/api/v1/orders/{id}/cancel",
+      "description": "Khách hủy thanh toán trước khi hết hạn",
+      "request": {
+        "params": {
+          "id": "ORD-20261128-a1b2c3d4"
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Hủy đơn hàng thành công",
+          "body": {
+            "order_id": "ORD-20261128-a1b2c3d4",
+            "status": "CANCELLED"
+          }
+        }
+      }
+    },
+    {
+      "name": "Bypass thanh toán giả lập (Demo)",
+      "method": "POST",
+      "path": "/api/v1/orders/{id}/pay",
+      "description": "Bypass dùng cho buổi báo cáo demo không cần dùng app ngân hàng thật",
+      "request": {
+        "params": {
+          "id": "ORD-20261128-a1b2c3d4"
+        },
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "provider": "SIMULATED"
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Xác nhận thanh toán giả lập và xuất Exit QR",
+          "body": {
+            "order_id": "ORD-20261128-a1b2c3d4",
+            "status": "PAID",
+            "receipt": {
+              "exit_qr_payload": "EXIT|ORD-20261128-a1b2c3d4|2026-11-28T09:31:00Z|e4c5b6a789012345"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "Webhook ngân hàng (VietQR Callback)",
+      "method": "POST",
+      "path": "/api/v1/webhooks/payment",
+      "description": "Cổng thanh toán gọi callback báo tiền đã vào tài khoản, xác thực chữ ký HMAC và trừ tồn kho",
+      "request": {
+        "headers": {
+          "Content-Type": "application/json",
+          "X-Signature": "c8f31b2628461ab7ef7017c6a9e144a991f868ad912e5a40bb5fa2328109bf15"
+        },
+        "body": {
+          "order_id": "ORD-20261128-a1b2c3d4",
+          "amount": 30000,
+          "transaction_id": "TX-NAPAS-99887766"
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Xử lý webhook thành công, ghi nhận giao dịch và trừ tồn kho",
+          "body": {
+            "status": "SUCCESS",
+            "order_id": "ORD-20261128-a1b2c3d4",
+            "exit_qr_payload": "EXIT|ORD-20261128-a1b2c3d4|2026-11-28T09:30:15Z|a7f9b8c2d1e03456"
+          }
+        },
+        "401": {
+          "description": "Chữ ký HMAC không hợp lệ",
+          "body": {
+            "error": "invalid webhook HMAC signature"
+          }
+        }
+      }
+    }
+  ]
+}
