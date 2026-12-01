@@ -16,7 +16,7 @@ flowchart TD
     W4["4. Timeout / Abandonment\nClient hangs or leaves -> 5m TTL expires (Lazy check -> EXPIRED)\nStock was never locked, zero inventory corruption"]
 
     W1 --> W2 --> W3
-    W3 -.->|"If unpaid after 5 mins"| W4
+    W3 -.->|"If unpaid after 5 mins"| W4 
 ```
 
 ### Workflow 1: Scan & Add to Cart
@@ -32,7 +32,7 @@ flowchart TD
 3. Server updates `cart_items`, recalculates `total_amount`, and returns the updated Cart JSON.
 4. App re-renders the updated cart.
 
-### Workflow 3: VietQR Payment, Bank Callback & Exit QR
+### Workflow 3: VietQR Payment, Bank Callback & Exit QR 
 1. Shopper taps **Pay** $\rightarrow$ App sends `POST /orders/checkout` (`Idempotency-Key` header + `{ cart_id }`).
 2. Server creates an `orders` record in `PENDING` status with `expires_at = NOW() + 5 minutes` (**stock is NOT locked or decremented**), generates the VietQR image URL & banking deep link, and returns the Order JSON.
 3. App displays the VietQR / **Open Bank App** button and polls `GET /orders/{order_id}/status` every 2 seconds.

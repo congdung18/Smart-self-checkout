@@ -1,0 +1,1 @@
+/home/depp/Code/NMCNPM/Project/Smart-self-checkout/node_modules/@embedded-postgres/linux-x64/native/bin/postgres "-D" "/home/depp/Code/NMCNPM/Project/Smart-self-checkout/.runtime/local/data" "-p" "55432" "-h" "127.0.0.1"
