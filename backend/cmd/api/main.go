@@ -1,0 +1,132 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"smart-self-checkout/internal/adapter/vietqr"
+	"smart-self-checkout/internal/config"
+	handler "smart-self-checkout/internal/handler/http"
+	"smart-self-checkout/internal/repository/postgres"
+	"smart-self-checkout/internal/service"
+)
+
+func main() {
+	cfg := config.Load()
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("Configuration validation failed: %v", err)
+	}
+	log.Printf("Starting Smart Self-Checkout Backend (Phase 1: Smart Shopping) [Env: %s]...", cfg.Env)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// 1. Initialize PostgreSQL Connection Pool
+	pool, err := postgres.NewPool(ctx, cfg.DatabaseURL, &postgres.PoolConfig{
+		MaxConns:        cfg.DBMaxConns,
+		MinConns:        cfg.DBMinConns,
+		MaxConnLifetime: cfg.DBMaxConnLifetime,
+		MaxConnIdleTime: cfg.DBMaxConnIdleTime,
+	})
+	if err != nil {
+		log.Fatalf("Database connection pool failed: %v", err)
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		log.Printf("WARNING: Cannot ping database at %s: %v (running with limited capability)", cfg.DatabaseURL, err)
+	} else {
+		log.Println("PostgreSQL connection pool healthy and ready.")
+	}
+
+	// 2. Repositories & TxManager
+	txManager := postgres.NewTxManager(pool)
+	productRepo := postgres.NewProductRepository(pool)
+	cartRepo := postgres.NewCartRepository(pool)
+	orderRepo := postgres.NewOrderRepository(pool)
+	paymentRepo := postgres.NewPaymentRepository(pool)
+
+	// 3. Adapters
+	var vietqrOpts []vietqr.GeneratorOption
+	if cfg.VietQRBaseURL != "" {
+		vietqrOpts = append(vietqrOpts, vietqr.WithBaseURL(cfg.VietQRBaseURL))
+	}
+	vietqrAdapter := vietqr.NewGenerator(cfg.VietQRBankID, cfg.VietQRAccountNo, cfg.VietQRAccountName, vietqrOpts...)
+
+	// 4. Services (Configured via Functional Options)
+	cartService := service.NewCartService(
+		cartRepo,
+		productRepo,
+		service.WithDefaultStoreID(cfg.DefaultStoreID),
+	)
+	paymentService := service.NewPaymentService(
+		orderRepo,
+		productRepo,
+		paymentRepo,
+		txManager,
+		cfg.WebhookHMACSecret,
+		service.WithExitQRSecret(cfg.ExitQRSigningSecret),
+	)
+	orderService := service.NewOrderService(
+		orderRepo,
+		cartRepo,
+		productRepo,
+		vietqrAdapter,
+		txManager,
+		cfg.ExitQRSigningSecret,
+		service.WithOrderTTL(cfg.OrderTTL),
+		service.WithPaymentRepo(paymentRepo),
+		service.WithPaymentFulfiller(paymentService),
+	)
+
+	// 5. TTL Background Worker
+	ttlWorker := service.NewTTLWorker(
+		orderRepo,
+		cfg.TTLSweepInterval,
+		service.WithSweepBatchSize(cfg.TTLSweepBatchSize),
+	)
+	ttlWorker.Start(ctx)
+
+	// 6. Handlers & Router (Decoupled with Interfaces & Router Options)
+	cartHandler := handler.NewCartHandler(cartService)
+	orderHandler := handler.NewOrderHandler(orderService)
+	webhookHandler := handler.NewWebhookHandler(paymentService)
+
+	router := handler.NewRouter(
+		cartHandler,
+		orderHandler,
+		webhookHandler,
+		handler.WithAllowedOrigins(cfg.CORSAllowedOrigins),
+	)
+
+	server := &http.Server{
+		Addr:         ":" + cfg.Port,
+		Handler:      router,
+		ReadTimeout:  cfg.ReadTimeout,
+		WriteTimeout: cfg.WriteTimeout,
+		IdleTimeout:  cfg.IdleTimeout,
+	}
+
+	go func() {
+		log.Printf("Server listening on port :%s", cfg.Port)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Server ListenAndServe error: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("Shutting down gracefully...")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Fatalf("Server shutdown failed: %v", err)
+	}
+	log.Println("Server gracefully stopped.")
+}
