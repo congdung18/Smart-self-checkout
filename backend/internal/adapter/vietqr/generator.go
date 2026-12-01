@@ -1,0 +1,81 @@
+package vietqr
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"smart-self-checkout/internal/domain"
+)
+
+const (
+	DefaultImageTemplate    = "https://img.vietqr.io/image/%s-%s-compact2.png?amount=%d&addInfo=%s&accountName=%s"
+	DefaultDeepLinkTemplate = "vietqr://pay?bank=%s&acc=%s&amount=%d&memo=%s"
+)
+
+type GeneratorOption func(*Generator)
+
+func WithBaseURL(baseURL string) GeneratorOption {
+	return func(g *Generator) {
+		trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+		if trimmed != "" {
+			g.imageTemplate = trimmed + "/%s-%s-compact2.png?amount=%d&addInfo=%s&accountName=%s"
+		}
+	}
+}
+
+func WithImageTemplate(tmpl string) GeneratorOption {
+	return func(g *Generator) {
+		if tmpl != "" {
+			g.imageTemplate = tmpl
+		}
+	}
+}
+
+func WithDeepLinkTemplate(tmpl string) GeneratorOption {
+	return func(g *Generator) {
+		if tmpl != "" {
+			g.deepLinkTemplate = tmpl
+		}
+	}
+}
+
+type Generator struct {
+	bankID           string
+	accountNo        string
+	accountName      string
+	imageTemplate    string
+	deepLinkTemplate string
+}
+
+func NewGenerator(bankID, accountNo, accountName string, opts ...GeneratorOption) *Generator {
+	g := &Generator{
+		bankID:           bankID,
+		accountNo:        accountNo,
+		accountName:      accountName,
+		imageTemplate:    DefaultImageTemplate,
+		deepLinkTemplate: DefaultDeepLinkTemplate,
+	}
+	for _, opt := range opts {
+		opt(g)
+	}
+	return g
+}
+
+// Generate tạo VietQR image URL và banking deep link
+func (g *Generator) Generate(orderID string, amount int) (*domain.VietQRInfo, error) {
+	if g.bankID == "" || g.accountNo == "" {
+		return nil, errors.New("vietqr bank_id and account_no must be configured")
+	}
+	memo := url.QueryEscape(orderID)
+	accName := url.QueryEscape(g.accountName)
+
+	qrURL := fmt.Sprintf(g.imageTemplate, g.bankID, g.accountNo, amount, memo, accName)
+	deepLink := fmt.Sprintf(g.deepLinkTemplate, g.bankID, g.accountNo, amount, memo)
+
+	return &domain.VietQRInfo{
+		QRURL:    qrURL,
+		DeepLink: deepLink,
+	}, nil
+}
