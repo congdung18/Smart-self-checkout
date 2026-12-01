@@ -164,7 +164,7 @@ To enable parallel development with clear Git attribution and zero merge conflic
 | Layer | Locked Technology & Libraries | Purpose |
 | :--- | :--- | :--- |
 | **Backend Server** | **Go (Golang)** (`go-chi/chi`, `jackc/pgx/v5`, `sqlc`, `goose`, `godotenv`, `caarlos0/env`, `log/slog`) | High-concurrency REST API, type-safe SQL via `sqlc`, atomic PostgreSQL transactions, offline VietQR payload generator, HMAC webhook verification. |
-| **Mobile Frontend** | **React Native + Expo (TypeScript)** (`expo-router`, `expo-camera`, `react-native-qrcode-svg`, `expo-haptics`, `expo-av`, `expo-linking`, `zustand`, `AsyncStorage`, `NativeWind`) | Cross-platform iOS/Android app with native barcode scanning, audio/haptic feedback, persistent cart state, banking deep links, and Exit QR receipt. |
+| **Mobile Frontend** | **React Native + Expo (TypeScript)** (`expo-router`, `expo-camera`, `react-native-qrcode-svg`, `expo-haptics`, `expo-audio`, `expo-linking`, `zustand`, `AsyncStorage`, `NativeWind`) | Cross-platform iOS/Android app with native barcode scanning, audio/haptic feedback, persistent cart state, banking deep links, and Exit QR receipt. |
 | **Database** | **PostgreSQL 16** (`postgres:16-alpine`) | ACID transactions, normalized Phase 1 schema, indexed barcode & order lookups. |
 | **Infra & Tooling** | **Docker Compose**, **`cloudflared`**, **GitHub Actions** | One-command local DB, free HTTPS tunneling for real-phone testing, and automated CI checks (`golangci-lint`, `go test`, `jest`). |
 | **Backend Testing** | **Go `testing` + `testify` + `net/http/httptest`** | Unit tests (VietQR math, VND totals) & API integration tests against PostgreSQL 16 in CI. |

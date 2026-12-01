@@ -60,5 +60,7 @@ The `main` branch is protected by repository rulesets (`Protect main branch (Tea
 3. **Expose Local Go API for Real-Phone Testing (Expo Go)**:
    ```bash
    cloudflared tunnel --url http://localhost:8080
-   # Set EXPO_PUBLIC_API_URL in .env to the generated https:// URL + /api/v1
+   # Set EXPO_PUBLIC_API_URL in frontend/.env.local to the generated https:// URL + /api/v1
    ```
+
+See [frontend setup](frontend/README.md) for the store ID, Expo launch and test commands.

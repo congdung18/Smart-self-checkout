@@ -1,56 +1,14 @@
-# Welcome to your Expo app 👋
+# Smart Self-Checkout · Frontend
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+Ứng dụng Expo cho người mua ở Phase 1. Chạy lệnh trong thư mục `frontend/`.
 
-## Get started
+1. Cài dependencies bằng `npm ci`.
+2. Sao chép `.env.example` thành `.env.local`. Đặt `EXPO_PUBLIC_STORE_ID` và `EXPO_PUBLIC_API_URL` (bao gồm `/api/v1`) theo backend. Điện thoại thật cần truy cập được URL này. Xem hướng dẫn tunnel trong README ở gốc repo.
+3. Với deep link ngân hàng dùng scheme riêng, đặt danh sách tên scheme được phép vào `EXPO_PUBLIC_BANK_SCHEMES`, phân cách bằng dấu phẩy. HTTPS được hỗ trợ sẵn.
+4. Chạy `npm start` và mở trên điện thoại. Chỉ bật `EXPO_PUBLIC_DEMO_PAYMENT=true` trong bản phát triển kết nối backend demo.
 
-1. Install dependencies
+App lưu phiên mua sắm trên thiết bị. API trả về giá, tổng tiền, VietQR và trạng thái thanh toán. Với mỗi dòng giỏ hàng, app đọc `barcode`, `quantity`, `name` và `price` (hoặc `product_name` và `unit_price`).
 
-   ```bash
-   npm install
-   ```
+Chạy `npm run typecheck`, `npm run lint` và `npm test` trước khi gửi PR. Kiểm tra quyền camera, rung, âm thanh và mở ứng dụng ngân hàng trên điện thoại thật.
 
-2. Start the app
-
-   ```bash
-   npx expo start
-   ```
-
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **src/app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
-
-```bash
-npm run reset-project
-```
-
-This command will move the starter code to the **example** directory and create a blank **src/app** directory where you can start developing.
-
-### Other setup steps
-
-- To set up ESLint for linting, run `npx expo lint`, or follow our guide on ["Using ESLint and Prettier"](https://docs.expo.dev/guides/using-eslint/)
-- If you'd like to set up unit testing, follow our guide on ["Unit Testing with Jest"](https://docs.expo.dev/develop/unit-testing/)
-- Learn more about the TypeScript setup in this template in our guide on ["Using TypeScript"](https://docs.expo.dev/guides/typescript/)
-
-## Learn more
-
-To learn more about developing your project with Expo, look at the following resources:
-
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
-
-## Join the community
-
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+Để chạy luồng Maestro, mở giỏ hàng trong bản phát triển có bật mô phỏng và kết nối API demo, rồi chạy `maestro test -e APP_ID="$APP_ID" -e PRODUCT_BARCODE="$PRODUCT_BARCODE" .maestro/checkout.yaml` với mã ứng dụng đang mở và một mã vạch có trong danh mục. Luồng này dùng ô nhập mã để kiểm tra giao diện độc lập với camera.

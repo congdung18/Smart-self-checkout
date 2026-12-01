@@ -46,6 +46,7 @@ action: brief introduction
 
 ## 3. Code Quality, Architecture & Spec Compliance
 
+- Before any edit, read all repository workflows in `.github/workflows/`, the applicable `AGENTS.md` and `README.md` files, and `docs/ssc-phase1.md` (plus the active phase specification if different).
 - **Spec-First Compliance (Mandatory)**:
   - Before writing or modifying any code, **must read the active phase specification file (`docs/ssc-phasex.md`, e.g., `docs/ssc-phase1.md`) first**.
   - Strictly obey the workflows, database schema, API contracts, and scope boundaries defined in that plan file. **Do not cross or deviate from it** without explicit approval.

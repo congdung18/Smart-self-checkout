@@ -11,6 +11,8 @@ concurrency:
 
 jobs:
   db-verify:
+    outputs:
+      backend: ${{ steps.sources.outputs.backend }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -28,6 +30,8 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
+      - id: sources
+        run: echo "backend=$(test -f backend/go.mod && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Apply schema and seed SQL
         env:
           PGPASSWORD: ci_password
@@ -36,7 +40,8 @@ jobs:
           psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f infra/migrations/002_seed.sql
 
   backend-verify:
-    if: hashFiles('backend/go.mod') != ''
+    needs: db-verify
+    if: needs.db-verify.outputs.backend == 'true'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -64,18 +69,19 @@ jobs:
           DATABASE_URL: postgres://postgres:ci_password@localhost:5432/smart_checkout?sslmode=disable
         run: go test -v -race ./...
 
-  mobile-verify:
-    if: hashFiles('mobile/package.json') != ''
+  frontend-verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
-          cache-dependency-path: mobile/package-lock.json
-      - name: Install, lint, and test mobile
-        working-directory: mobile
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install, typecheck, lint, and test frontend
+        working-directory: frontend
         run: |
           npm ci
-          npm test -- --passWithNoTests
+          npm run typecheck
+          npm run lint
+          npm test
