@@ -36,13 +36,15 @@ func MapDomainError(w http.ResponseWriter, err error) {
 		errors.Is(err, domain.ErrProductInactive),
 		errors.Is(err, domain.ErrCartAbandoned),
 		errors.Is(err, domain.ErrCartCheckedOut),
-		errors.Is(err, domain.ErrInvalidAmount):
+		errors.Is(err, domain.ErrInvalidAmount),
+		errors.Is(err, domain.ErrInvalidIdempotencyKey):
 		RespondError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, domain.ErrOrderExpired):
 		RespondError(w, http.StatusGone, err.Error())
 	case errors.Is(err, domain.ErrInvalidOrderState),
 		errors.Is(err, domain.ErrOrderAlreadyPaid),
-		errors.Is(err, domain.ErrDuplicateCallback):
+		errors.Is(err, domain.ErrDuplicateCallback),
+		errors.Is(err, domain.ErrIdempotencyKeyConflict):
 		RespondError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, domain.ErrInvalidSignature):
 		RespondError(w, http.StatusUnauthorized, err.Error())

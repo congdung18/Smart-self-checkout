@@ -43,8 +43,15 @@ func (r *CartRepository) CreateCart(ctx context.Context, storeID string) (*domai
 }
 
 func (r *CartRepository) GetCart(ctx context.Context, cartID string) (*domain.Cart, error) {
+	return r.getCart(ctx, cartID, false)
+}
+
+func (r *CartRepository) getCart(ctx context.Context, cartID string, forUpdate bool) (*domain.Cart, error) {
 	db := getDB(ctx, r.pool)
 	query := `SELECT id, store_id, status, created_at FROM carts WHERE id = $1`
+	if forUpdate {
+		query += ` FOR UPDATE`
+	}
 	var c domain.Cart
 	err := db.QueryRow(ctx, query, cartID).Scan(&c.ID, &c.StoreID, &c.Status, &c.CreatedAt)
 	if err != nil {
@@ -57,7 +64,16 @@ func (r *CartRepository) GetCart(ctx context.Context, cartID string) (*domain.Ca
 }
 
 func (r *CartRepository) GetCartSummary(ctx context.Context, cartID string) (*domain.CartSummary, error) {
-	cart, err := r.GetCart(ctx, cartID)
+	return r.getCartSummary(ctx, cartID, false)
+}
+
+// GetCartSummaryForUpdate khóa dòng cart bằng FOR UPDATE trong transaction để chống race condition khi checkout
+func (r *CartRepository) GetCartSummaryForUpdate(ctx context.Context, cartID string) (*domain.CartSummary, error) {
+	return r.getCartSummary(ctx, cartID, true)
+}
+
+func (r *CartRepository) getCartSummary(ctx context.Context, cartID string, forUpdate bool) (*domain.CartSummary, error) {
+	cart, err := r.getCart(ctx, cartID, forUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -147,4 +163,18 @@ func (r *CartRepository) UpdateCartStatus(ctx context.Context, cartID string, st
 	query := `UPDATE carts SET status = $2 WHERE id = $1`
 	_, err := db.Exec(ctx, query, cartID, string(status))
 	return err
+}
+
+// MarkCartCheckedOut chuyển giỏ hàng từ ACTIVE sang CHECKED_OUT có điều kiện nguyên tử
+func (r *CartRepository) MarkCartCheckedOut(ctx context.Context, cartID string) error {
+	db := getDB(ctx, r.pool)
+	query := `UPDATE carts SET status = $2 WHERE id = $1 AND status = $3`
+	cmdTag, err := db.Exec(ctx, query, cartID, string(domain.CartStatusCheckedOut), string(domain.CartStatusActive))
+	if err != nil {
+		return err
+	}
+	if cmdTag.RowsAffected() == 0 {
+		return domain.ErrCartCheckedOut
+	}
+	return nil
 }

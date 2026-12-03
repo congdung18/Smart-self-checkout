@@ -34,6 +34,7 @@ jobs:
         run: |
           psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f infra/migrations/001_schema.sql
           psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f infra/migrations/002_seed.sql
+          psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f infra/migrations/003_checkout_idempotency.sql
 
   backend-verify:
     if: hashFiles('backend/go.mod') != ''

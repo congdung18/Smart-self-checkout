@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"smart-self-checkout/internal/domain"
@@ -98,70 +100,132 @@ func (s *OrderService) generateOrderID() string {
 	return fmt.Sprintf("%s-%s-%s", s.orderIDPrefix, now.Format("20060102"), hex.EncodeToString(b))
 }
 
-// Checkout tạo đơn hàng PENDING với TTL có thể cấu hình. Bám sát spec Phase 1: KHÔNG khóa hay trừ tồn kho
-func (s *OrderService) Checkout(ctx context.Context, cartID string) (*domain.CheckoutResult, error) {
-	summary, err := s.cartRepo.GetCartSummary(ctx, cartID)
-	if err != nil {
-		return nil, err
-	}
-	if summary.Status == domain.CartStatusCheckedOut {
-		return nil, domain.ErrCartCheckedOut
-	}
-	if summary.Status == domain.CartStatusAbandoned {
-		return nil, domain.ErrCartAbandoned
-	}
-	if len(summary.Items) == 0 {
-		return nil, domain.ErrCartEmpty
+// Checkout tạo đơn hàng PENDING với TTL có thể cấu hình. Không trừ tồn kho
+func (s *OrderService) Checkout(ctx context.Context, cartID, idempotencyKey string) (*domain.CheckoutResult, error) {
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	if len(idempotencyKey) > domain.DefaultMaxIdempotencyKeyLen {
+		return nil, domain.ErrInvalidIdempotencyKey
 	}
 
-	now := time.Now()
-	orderID := s.generateOrderID()
-	expiresAt := now.Add(s.ttl)
-
-	orderItems := make([]domain.OrderItem, len(summary.Items))
-	for i, it := range summary.Items {
-		orderItems[i] = domain.OrderItem{
-			OrderID:     orderID,
-			Barcode:     it.Barcode,
-			ProductName: it.Name,
-			UnitPrice:   it.UnitPrice,
-			Quantity:    it.Quantity,
-			Subtotal:    it.Subtotal,
+	// Fast-path cho request retry có Idempotency-Key
+	if idempotencyKey != "" {
+		existingOrder, err := s.orderRepo.GetByIdempotencyKey(ctx, idempotencyKey)
+		if err == nil {
+			return s.buildCheckoutReplayResult(existingOrder, cartID)
+		}
+		if !errors.Is(err, domain.ErrOrderNotFound) {
+			return nil, err
 		}
 	}
 
-	order := &domain.Order{
-		ID:          orderID,
-		CartID:      cartID,
-		TotalAmount: summary.TotalAmount,
-		Status:      domain.StatusPending,
-		CreatedAt:   now,
-		ExpiresAt:   expiresAt,
-		Items:       orderItems,
-	}
+	var resultOrder *domain.Order
+	var isReplay bool
 
-	err = s.txManager.ExecTx(ctx, func(txCtx context.Context) error {
+	err := s.txManager.ExecTx(ctx, func(txCtx context.Context) error {
+		// Khóa dòng cart bằng FOR UPDATE để tuần tự hóa các request checkout đồng thời
+		summary, err := s.cartRepo.GetCartSummaryForUpdate(txCtx, cartID)
+		if err != nil {
+			return err
+		}
+
+		// Kiểm tra lại Idempotency-Key bên trong transaction sau khi đã giữ khóa
+		if idempotencyKey != "" {
+			existingOrder, err := s.orderRepo.GetByIdempotencyKey(txCtx, idempotencyKey)
+			if err == nil {
+				if existingOrder.CartID != cartID {
+					return domain.ErrIdempotencyKeyConflict
+				}
+				resultOrder = existingOrder
+				isReplay = true
+				return nil
+			}
+			if !errors.Is(err, domain.ErrOrderNotFound) {
+				return err
+			}
+		}
+
+		if summary.Status == domain.CartStatusCheckedOut {
+			return domain.ErrCartCheckedOut
+		}
+		if summary.Status == domain.CartStatusAbandoned {
+			return domain.ErrCartAbandoned
+		}
+		if len(summary.Items) == 0 {
+			return domain.ErrCartEmpty
+		}
+
+		now := time.Now()
+		orderID := s.generateOrderID()
+		expiresAt := now.Add(s.ttl)
+
+		orderItems := make([]domain.OrderItem, len(summary.Items))
+		for i, it := range summary.Items {
+			orderItems[i] = domain.OrderItem{
+				OrderID:     orderID,
+				Barcode:     it.Barcode,
+				ProductName: it.Name,
+				UnitPrice:   it.UnitPrice,
+				Quantity:    it.Quantity,
+				Subtotal:    it.Subtotal,
+			}
+		}
+
+		order := &domain.Order{
+			ID:             orderID,
+			CartID:         cartID,
+			IdempotencyKey: idempotencyKey,
+			TotalAmount:    summary.TotalAmount,
+			Status:         domain.StatusPending,
+			CreatedAt:      now,
+			ExpiresAt:      expiresAt,
+			Items:          orderItems,
+		}
+
 		if err := s.orderRepo.CreateOrder(txCtx, order, orderItems); err != nil {
 			return err
 		}
-		// Đánh dấu giỏ hàng CHECKED_OUT
-		return s.cartRepo.UpdateCartStatus(txCtx, cartID, domain.CartStatusCheckedOut)
+		// Đánh dấu giỏ hàng CHECKED_OUT chỉ khi đang ACTIVE
+		if err := s.cartRepo.MarkCartCheckedOut(txCtx, cartID); err != nil {
+			return err
+		}
+
+		resultOrder = order
+		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create order error: %w", err)
+		return nil, err
 	}
 
-	qrInfo, err := s.vietqr.Generate(orderID, order.TotalAmount)
+	qrInfo, err := s.vietqr.Generate(resultOrder.ID, resultOrder.TotalAmount)
 	if err != nil {
 		return nil, fmt.Errorf("generate vietqr error: %w", err)
 	}
 
 	return &domain.CheckoutResult{
-		OrderID:     order.ID,
-		Status:      order.Status,
-		TotalAmount: order.TotalAmount,
+		OrderID:     resultOrder.ID,
+		Status:      resultOrder.Status,
+		TotalAmount: resultOrder.TotalAmount,
 		VietQR:      *qrInfo,
-		ExpiresAt:   order.ExpiresAt,
+		ExpiresAt:   resultOrder.ExpiresAt,
+		IsReplay:    isReplay,
+	}, nil
+}
+
+func (s *OrderService) buildCheckoutReplayResult(existingOrder *domain.Order, cartID string) (*domain.CheckoutResult, error) {
+	if existingOrder.CartID != cartID {
+		return nil, domain.ErrIdempotencyKeyConflict
+	}
+	qrInfo, err := s.vietqr.Generate(existingOrder.ID, existingOrder.TotalAmount)
+	if err != nil {
+		return nil, fmt.Errorf("generate vietqr error: %w", err)
+	}
+	return &domain.CheckoutResult{
+		OrderID:     existingOrder.ID,
+		Status:      existingOrder.Status,
+		TotalAmount: existingOrder.TotalAmount,
+		VietQR:      *qrInfo,
+		ExpiresAt:   existingOrder.ExpiresAt,
+		IsReplay:    true,
 	}, nil
 }
 
