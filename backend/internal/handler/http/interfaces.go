@@ -18,7 +18,7 @@ type CartService interface {
 
 // OrderService định nghĩa giao diện use case cho OrderHandler
 type OrderService interface {
-	Checkout(ctx context.Context, cartID string) (*domain.CheckoutResult, error)
+	Checkout(ctx context.Context, cartID, idempotencyKey string) (*domain.CheckoutResult, error)
 	GetStatus(ctx context.Context, orderID string) (*domain.OrderStatusResponse, error)
 	CancelOrder(ctx context.Context, orderID string) error
 	SimulatePayment(ctx context.Context, orderID string) (*domain.OrderStatusResponse, error)

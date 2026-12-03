@@ -15,21 +15,23 @@ const (
 )
 
 const (
-	DefaultOrderIDPrefix     = "ORD"
-	DefaultOrderTTL          = 5 * time.Minute
-	DefaultTTLSweepInterval  = 30 * time.Second
-	DefaultTTLSweepBatchSize = 100
+	DefaultOrderIDPrefix        = "ORD"
+	DefaultOrderTTL             = 5 * time.Minute
+	DefaultTTLSweepInterval     = 30 * time.Second
+	DefaultTTLSweepBatchSize    = 100
+	DefaultMaxIdempotencyKeyLen = 128
 )
 
 type Order struct {
-	ID          string      `json:"order_id"`
-	CartID      string      `json:"cart_id"`
-	TotalAmount int         `json:"total_amount"` // Integer VND
-	Status      OrderStatus `json:"status"`
-	CreatedAt   time.Time   `json:"created_at"`
-	PaidAt      *time.Time  `json:"paid_at,omitempty"`
-	ExpiresAt   time.Time   `json:"expires_at"` // created_at + 5 minutes
-	Items       []OrderItem `json:"items,omitempty"`
+	ID             string      `json:"order_id"`
+	CartID         string      `json:"cart_id"`
+	IdempotencyKey string      `json:"-"`
+	TotalAmount    int         `json:"total_amount"` // Integer VND
+	Status         OrderStatus `json:"status"`
+	CreatedAt      time.Time   `json:"created_at"`
+	PaidAt         *time.Time  `json:"paid_at,omitempty"`
+	ExpiresAt      time.Time   `json:"expires_at"` // created_at + 5 minutes
+	Items          []OrderItem `json:"items,omitempty"`
 }
 
 type OrderItem struct {
@@ -63,11 +65,13 @@ type CheckoutResult struct {
 	TotalAmount int         `json:"total_amount"`
 	VietQR      VietQRInfo  `json:"vietqr"`
 	ExpiresAt   time.Time   `json:"expires_at"`
+	IsReplay    bool        `json:"-"`
 }
 
 type OrderRepository interface {
 	CreateOrder(ctx context.Context, order *Order, items []OrderItem) error
 	GetByID(ctx context.Context, orderID string) (*Order, error)
+	GetByIdempotencyKey(ctx context.Context, key string) (*Order, error)
 	GetWithItems(ctx context.Context, orderID string) (*Order, []OrderItem, error)
 	GetWithItemsForUpdate(ctx context.Context, orderID string) (*Order, []OrderItem, error)
 	UpdateStatus(ctx context.Context, orderID string, status OrderStatus, paidAt *time.Time) error

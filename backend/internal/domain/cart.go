@@ -47,8 +47,10 @@ type CartRepository interface {
 	CreateCart(ctx context.Context, storeID string) (*Cart, error)
 	GetCart(ctx context.Context, cartID string) (*Cart, error)
 	GetCartSummary(ctx context.Context, cartID string) (*CartSummary, error)
+	GetCartSummaryForUpdate(ctx context.Context, cartID string) (*CartSummary, error)
 	AddItem(ctx context.Context, cartID string, barcode string, quantity int) error
 	UpdateItemQuantity(ctx context.Context, cartID string, barcode string, quantity int) error
 	RemoveItem(ctx context.Context, cartID string, barcode string) error
 	UpdateCartStatus(ctx context.Context, cartID string, status CartStatus) error
+	MarkCartCheckedOut(ctx context.Context, cartID string) error
 }

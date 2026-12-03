@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,8 +32,10 @@ func (m *mockProductRepo) DecrementStock(ctx context.Context, barcode string, qu
 
 // Mock CartRepository
 type mockCartRepo struct {
-	carts map[string]*domain.Cart
-	items map[string]map[string]int // cartID -> barcode -> qty
+	mu          sync.Mutex
+	carts       map[string]*domain.Cart
+	items       map[string]map[string]int // cartID -> barcode -> qty
+	cartCounter int
 }
 
 func newMockCartRepo() *mockCartRepo {
@@ -43,8 +46,15 @@ func newMockCartRepo() *mockCartRepo {
 }
 
 func (m *mockCartRepo) CreateCart(ctx context.Context, storeID string) (*domain.Cart, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := "CRT-test"
+	if m.cartCounter > 0 {
+		id = "CRT-test-" + string(rune('a'+m.cartCounter))
+	}
+	m.cartCounter++
 	c := &domain.Cart{
-		ID:        "CRT-test",
+		ID:        id,
 		StoreID:   storeID,
 		Status:    domain.CartStatusActive,
 		CreatedAt: time.Now(),
@@ -55,16 +65,21 @@ func (m *mockCartRepo) CreateCart(ctx context.Context, storeID string) (*domain.
 }
 
 func (m *mockCartRepo) GetCart(ctx context.Context, cartID string) (*domain.Cart, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if c, ok := m.carts[cartID]; ok {
-		return c, nil
+		copyCart := *c
+		return &copyCart, nil
 	}
 	return nil, domain.ErrCartNotFound
 }
 
 func (m *mockCartRepo) GetCartSummary(ctx context.Context, cartID string) (*domain.CartSummary, error) {
-	c, err := m.GetCart(ctx, cartID)
-	if err != nil {
-		return nil, err
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.carts[cartID]
+	if !ok {
+		return nil, domain.ErrCartNotFound
 	}
 	var items []domain.CartItem
 	var total int
@@ -90,7 +105,13 @@ func (m *mockCartRepo) GetCartSummary(ctx context.Context, cartID string) (*doma
 	}, nil
 }
 
+func (m *mockCartRepo) GetCartSummaryForUpdate(ctx context.Context, cartID string) (*domain.CartSummary, error) {
+	return m.GetCartSummary(ctx, cartID)
+}
+
 func (m *mockCartRepo) AddItem(ctx context.Context, cartID, barcode string, quantity int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if _, ok := m.items[cartID]; !ok {
 		m.items[cartID] = make(map[string]int)
 	}
@@ -99,24 +120,45 @@ func (m *mockCartRepo) AddItem(ctx context.Context, cartID, barcode string, quan
 }
 
 func (m *mockCartRepo) UpdateItemQuantity(ctx context.Context, cartID, barcode string, quantity int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if quantity <= 0 {
-		return m.RemoveItem(ctx, cartID, barcode)
+		delete(m.items[cartID], barcode)
+		return nil
 	}
 	m.items[cartID][barcode] = quantity
 	return nil
 }
 
 func (m *mockCartRepo) RemoveItem(ctx context.Context, cartID, barcode string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	delete(m.items[cartID], barcode)
 	return nil
 }
 
 func (m *mockCartRepo) UpdateCartStatus(ctx context.Context, cartID string, status domain.CartStatus) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if c, ok := m.carts[cartID]; ok {
 		c.Status = status
 		return nil
 	}
 	return domain.ErrCartNotFound
+}
+
+func (m *mockCartRepo) MarkCartCheckedOut(ctx context.Context, cartID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.carts[cartID]
+	if !ok {
+		return domain.ErrCartNotFound
+	}
+	if c.Status != domain.CartStatusActive {
+		return domain.ErrCartCheckedOut
+	}
+	c.Status = domain.CartStatusCheckedOut
+	return nil
 }
 
 func TestCartService_Workflow(t *testing.T) {

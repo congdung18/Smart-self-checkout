@@ -2,6 +2,10 @@ package service_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +15,7 @@ import (
 
 // Mock OrderRepository
 type mockOrderRepo struct {
+	mu     sync.Mutex
 	orders map[string]*domain.Order
 	items  map[string][]domain.OrderItem
 }
@@ -23,24 +28,49 @@ func newMockOrderRepo() *mockOrderRepo {
 }
 
 func (m *mockOrderRepo) CreateOrder(ctx context.Context, order *domain.Order, items []domain.OrderItem) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.orders {
+		if order.IdempotencyKey != "" && existing.IdempotencyKey == order.IdempotencyKey {
+			return domain.ErrIdempotencyKeyConflict
+		}
+		if existing.CartID == order.CartID && (existing.Status == domain.StatusPending || existing.Status == domain.StatusPaid) {
+			return domain.ErrCartCheckedOut
+		}
+	}
 	m.orders[order.ID] = order
 	m.items[order.ID] = items
 	return nil
 }
 
 func (m *mockOrderRepo) GetByID(ctx context.Context, orderID string) (*domain.Order, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if o, ok := m.orders[orderID]; ok {
 		return o, nil
 	}
 	return nil, domain.ErrOrderNotFound
 }
 
-func (m *mockOrderRepo) GetWithItems(ctx context.Context, orderID string) (*domain.Order, []domain.OrderItem, error) {
-	o, err := m.GetByID(ctx, orderID)
-	if err != nil {
-		return nil, nil, err
+func (m *mockOrderRepo) GetByIdempotencyKey(ctx context.Context, key string) (*domain.Order, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, o := range m.orders {
+		if o.IdempotencyKey == key {
+			copyOrder := *o
+			return &copyOrder, nil
+		}
 	}
-	return o, m.items[orderID], nil
+	return nil, domain.ErrOrderNotFound
+}
+
+func (m *mockOrderRepo) GetWithItems(ctx context.Context, orderID string) (*domain.Order, []domain.OrderItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if o, ok := m.orders[orderID]; ok {
+		return o, m.items[orderID], nil
+	}
+	return nil, nil, domain.ErrOrderNotFound
 }
 
 func (m *mockOrderRepo) GetWithItemsForUpdate(ctx context.Context, orderID string) (*domain.Order, []domain.OrderItem, error) {
@@ -48,6 +78,8 @@ func (m *mockOrderRepo) GetWithItemsForUpdate(ctx context.Context, orderID strin
 }
 
 func (m *mockOrderRepo) UpdateStatus(ctx context.Context, orderID string, status domain.OrderStatus, paidAt *time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if o, ok := m.orders[orderID]; ok {
 		o.Status = status
 		o.PaidAt = paidAt
@@ -57,6 +89,8 @@ func (m *mockOrderRepo) UpdateStatus(ctx context.Context, orderID string, status
 }
 
 func (m *mockOrderRepo) GetExpiredPendingOrders(ctx context.Context, now time.Time, limit int) ([]*domain.Order, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var list []*domain.Order
 	for _, o := range m.orders {
 		if o.Status == domain.StatusPending && now.After(o.ExpiresAt) {
@@ -66,10 +100,14 @@ func (m *mockOrderRepo) GetExpiredPendingOrders(ctx context.Context, now time.Ti
 	return list, nil
 }
 
-// Mock TxManager (No-op)
-type mockTxManager struct{}
+// Mock TxManager (Serializes transactions to simulate PostgreSQL row locks)
+type mockTxManager struct {
+	mu sync.Mutex
+}
 
 func (m *mockTxManager) ExecTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return fn(ctx)
 }
 
@@ -108,7 +146,7 @@ func TestOrderService_Workflow(t *testing.T) {
 	orderSvc := service.NewOrderService(oRepo, cRepo, pRepo, vietqr, txMgr, secret)
 
 	// 1. Checkout (Creates PENDING order with 5m TTL)
-	res, err := orderSvc.Checkout(ctx, "CRT-test")
+	res, err := orderSvc.Checkout(ctx, "CRT-test", "")
 	if err != nil {
 		t.Fatalf("Checkout failed: %v", err)
 	}
@@ -172,7 +210,7 @@ func TestOrderService_Options(t *testing.T) {
 		service.WithOrderIDPrefix("CUSTOM"),
 	)
 
-	res, err := orderSvc.Checkout(ctx, "CRT-test")
+	res, err := orderSvc.Checkout(ctx, "CRT-test", "")
 	if err != nil {
 		t.Fatalf("Checkout failed: %v", err)
 	}
@@ -218,7 +256,7 @@ func TestOrderService_SimulatePaymentWithAuditTrail(t *testing.T) {
 		service.WithPaymentFulfiller(paySvc),
 	)
 
-	checkoutRes, err := orderSvc.Checkout(ctx, "CRT-test")
+	checkoutRes, err := orderSvc.Checkout(ctx, "CRT-test", "")
 	if err != nil {
 		t.Fatalf("Checkout failed: %v", err)
 	}
@@ -272,20 +310,20 @@ func TestOrderService_Checkout_InvalidCartStatus(t *testing.T) {
 	)
 
 	// First checkout should succeed
-	_, err := orderSvc.Checkout(ctx, "CRT-test")
+	_, err := orderSvc.Checkout(ctx, "CRT-test", "")
 	if err != nil {
 		t.Fatalf("First Checkout failed: %v", err)
 	}
 
 	// Second checkout on same cart (already CHECKED_OUT) must fail with ErrCartCheckedOut
-	_, err = orderSvc.Checkout(ctx, "CRT-test")
+	_, err = orderSvc.Checkout(ctx, "CRT-test", "")
 	if err != domain.ErrCartCheckedOut {
 		t.Fatalf("expected ErrCartCheckedOut on checked out cart, got %v", err)
 	}
 
 	// Checkout on ABANDONED cart must fail with ErrCartAbandoned
 	cRepo.carts["CRT-test"].Status = domain.CartStatusAbandoned
-	_, err = orderSvc.Checkout(ctx, "CRT-test")
+	_, err = orderSvc.Checkout(ctx, "CRT-test", "")
 	if err != domain.ErrCartAbandoned {
 		t.Fatalf("expected ErrCartAbandoned on abandoned cart, got %v", err)
 	}
@@ -341,5 +379,206 @@ func TestOrderService_CancelOrderAndSimulateEdgeCases(t *testing.T) {
 	_, err = orderSvc.SimulatePayment(ctx, "ORD-CANCELLED")
 	if err == nil {
 		t.Fatalf("expected error when simulating payment for cancelled order, got nil")
+	}
+}
+
+func TestOrderService_Checkout_Idempotency(t *testing.T) {
+	ctx := context.Background()
+	pRepo := &mockProductRepo{
+		products: map[string]*domain.Product{
+			"8934588012112": {
+				Barcode: "8934588012112",
+				Name:    "Trà Xanh Không Độ",
+				Price:   10000,
+				Stock:   50,
+			},
+		},
+	}
+	cRepo := newMockCartRepo()
+	cart1, _ := cRepo.CreateCart(ctx, "STORE-01")
+	_ = cRepo.AddItem(ctx, cart1.ID, "8934588012112", 2)
+
+	cart2, _ := cRepo.CreateCart(ctx, "STORE-01")
+	_ = cRepo.AddItem(ctx, cart2.ID, "8934588012112", 1)
+
+	oRepo := newMockOrderRepo()
+	txMgr := &mockTxManager{}
+	vietqr := &mockVietQRAdapter{}
+	orderSvc := service.NewOrderService(oRepo, cRepo, pRepo, vietqr, txMgr, "test-secret")
+
+	// 1. Initial checkout with Idempotency-Key
+	first, err := orderSvc.Checkout(ctx, cart1.ID, "idemp-key-001")
+	if err != nil {
+		t.Fatalf("initial checkout failed: %v", err)
+	}
+	if first.IsReplay {
+		t.Errorf("expected IsReplay=false on first checkout")
+	}
+
+	// 2. Retry with same Idempotency-Key and same cart_id -> returns original order
+	retry, err := orderSvc.Checkout(ctx, cart1.ID, "idemp-key-001")
+	if err != nil {
+		t.Fatalf("idempotent retry failed: %v", err)
+	}
+	if !retry.IsReplay {
+		t.Errorf("expected IsReplay=true on retry")
+	}
+	if retry.OrderID != first.OrderID || retry.TotalAmount != first.TotalAmount {
+		t.Errorf("expected same order (%s, %d), got (%s, %d)", first.OrderID, first.TotalAmount, retry.OrderID, retry.TotalAmount)
+	}
+	if len(oRepo.orders) != 1 {
+		t.Errorf("expected 1 order in repo, got %d", len(oRepo.orders))
+	}
+
+	// 3. Reusing same Idempotency-Key for a different cart_id -> ErrIdempotencyKeyConflict
+	_, err = orderSvc.Checkout(ctx, cart2.ID, "idemp-key-001")
+	if !errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+		t.Errorf("expected ErrIdempotencyKeyConflict, got %v", err)
+	}
+
+	// 4. Different Idempotency-Key on already CHECKED_OUT cart1 -> ErrCartCheckedOut
+	_, err = orderSvc.Checkout(ctx, cart1.ID, "idemp-key-002")
+	if !errors.Is(err, domain.ErrCartCheckedOut) {
+		t.Errorf("expected ErrCartCheckedOut, got %v", err)
+	}
+
+	// 5. Oversized Idempotency-Key -> ErrInvalidIdempotencyKey
+	_, err = orderSvc.Checkout(ctx, cart2.ID, strings.Repeat("x", domain.DefaultMaxIdempotencyKeyLen+1))
+	if !errors.Is(err, domain.ErrInvalidIdempotencyKey) {
+		t.Errorf("expected ErrInvalidIdempotencyKey, got %v", err)
+	}
+}
+
+func TestOrderService_Checkout_ConcurrentSameCart(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("distinct keys create only one order", func(t *testing.T) {
+		pRepo := &mockProductRepo{}
+		cRepo := newMockCartRepo()
+		cart, _ := cRepo.CreateCart(ctx, "STORE-01")
+		_ = cRepo.AddItem(ctx, cart.ID, "8934588012112", 2)
+
+		oRepo := newMockOrderRepo()
+		txMgr := &mockTxManager{}
+		vietqr := &mockVietQRAdapter{}
+		orderSvc := service.NewOrderService(oRepo, cRepo, pRepo, vietqr, txMgr, "test-secret")
+
+		const workers = 10
+		start := make(chan struct{})
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, err := orderSvc.Checkout(ctx, cart.ID, fmt.Sprintf("key-%d", idx))
+				errs <- err
+			}(i)
+		}
+
+		close(start)
+		wg.Wait()
+		close(errs)
+
+		var successCount, checkedOutErrCount int
+		for err := range errs {
+			switch {
+			case err == nil:
+				successCount++
+			case errors.Is(err, domain.ErrCartCheckedOut):
+				checkedOutErrCount++
+			default:
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+
+		if successCount != 1 {
+			t.Errorf("expected exactly 1 successful checkout, got %d", successCount)
+		}
+		if checkedOutErrCount != workers-1 {
+			t.Errorf("expected %d ErrCartCheckedOut, got %d", workers-1, checkedOutErrCount)
+		}
+		if len(oRepo.orders) != 1 {
+			t.Errorf("expected exactly 1 order created, got %d", len(oRepo.orders))
+		}
+	})
+
+	t.Run("same idempotency key converges to one order", func(t *testing.T) {
+		pRepo := &mockProductRepo{}
+		cRepo := newMockCartRepo()
+		cart, _ := cRepo.CreateCart(ctx, "STORE-01")
+		_ = cRepo.AddItem(ctx, cart.ID, "8934588012112", 2)
+
+		oRepo := newMockOrderRepo()
+		txMgr := &mockTxManager{}
+		vietqr := &mockVietQRAdapter{}
+		orderSvc := service.NewOrderService(oRepo, cRepo, pRepo, vietqr, txMgr, "test-secret")
+
+		const workers = 10
+		start := make(chan struct{})
+		type outcome struct {
+			res *domain.CheckoutResult
+			err error
+		}
+		results := make(chan outcome, workers)
+		var wg sync.WaitGroup
+
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				res, err := orderSvc.Checkout(ctx, cart.ID, "same-race-key")
+				results <- outcome{res: res, err: err}
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+		close(results)
+
+		var orderID string
+		for out := range results {
+			if out.err != nil {
+				t.Fatalf("expected all concurrent retries with same key to succeed, got %v", out.err)
+			}
+			if orderID == "" {
+				orderID = out.res.OrderID
+			} else if out.res.OrderID != orderID {
+				t.Errorf("expected consistent order_id %s, got %s", orderID, out.res.OrderID)
+			}
+		}
+		if len(oRepo.orders) != 1 {
+			t.Errorf("expected exactly 1 order created, got %d", len(oRepo.orders))
+		}
+	})
+}
+
+func TestOrderService_Checkout_EmptyKeyMultipleCarts(t *testing.T) {
+	ctx := context.Background()
+	pRepo := &mockProductRepo{}
+	cRepo := newMockCartRepo()
+	cart1, _ := cRepo.CreateCart(ctx, "STORE-01")
+	_ = cRepo.AddItem(ctx, cart1.ID, "8934588012112", 1)
+	cart2, _ := cRepo.CreateCart(ctx, "STORE-01")
+	_ = cRepo.AddItem(ctx, cart2.ID, "8934588012112", 2)
+
+	oRepo := newMockOrderRepo()
+	txMgr := &mockTxManager{}
+	vietqr := &mockVietQRAdapter{}
+	orderSvc := service.NewOrderService(oRepo, cRepo, pRepo, vietqr, txMgr, "test-secret")
+
+	res1, err := orderSvc.Checkout(ctx, cart1.ID, "")
+	if err != nil {
+		t.Fatalf("cart1 checkout without key failed: %v", err)
+	}
+	res2, err := orderSvc.Checkout(ctx, cart2.ID, "")
+	if err != nil {
+		t.Fatalf("cart2 checkout without key failed: %v", err)
+	}
+	if res1.OrderID == res2.OrderID {
+		t.Errorf("expected distinct order IDs for distinct carts")
 	}
 }

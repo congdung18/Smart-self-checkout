@@ -32,13 +32,18 @@ func (h *OrderHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.orderService.Checkout(r.Context(), req.CartID)
+	idempotencyKey := r.Header.Get("Idempotency-Key")
+	result, err := h.orderService.Checkout(r.Context(), req.CartID, idempotencyKey)
 	if err != nil {
 		MapDomainError(w, err)
 		return
 	}
 
-	RespondJSON(w, http.StatusCreated, result)
+	statusCode := http.StatusCreated
+	if result.IsReplay {
+		statusCode = http.StatusOK
+	}
+	RespondJSON(w, statusCode, result)
 }
 
 // GET /orders/{id}/status

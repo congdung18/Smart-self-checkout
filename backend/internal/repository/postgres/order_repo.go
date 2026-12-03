@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"smart-self-checkout/internal/domain"
 )
@@ -20,12 +21,25 @@ func NewOrderRepository(pool *pgxpool.Pool) *OrderRepository {
 
 func (r *OrderRepository) CreateOrder(ctx context.Context, order *domain.Order, items []domain.OrderItem) error {
 	db := getDB(ctx, r.pool)
+	var idempKey *string
+	if order.IdempotencyKey != "" {
+		idempKey = &order.IdempotencyKey
+	}
 	orderQuery := `
-		INSERT INTO orders (id, cart_id, total_amount, status, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO orders (id, cart_id, idempotency_key, total_amount, status, created_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`
-	_, err := db.Exec(ctx, orderQuery, order.ID, order.CartID, order.TotalAmount, string(order.Status), order.CreatedAt, order.ExpiresAt)
+	_, err := db.Exec(ctx, orderQuery, order.ID, order.CartID, idempKey, order.TotalAmount, string(order.Status), order.CreatedAt, order.ExpiresAt)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			switch pgErr.ConstraintName {
+			case "uq_orders_idempotency_key":
+				return domain.ErrIdempotencyKeyConflict
+			case "uq_orders_active_cart":
+				return domain.ErrCartCheckedOut
+			}
+		}
 		return err
 	}
 
@@ -43,17 +57,11 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, order *domain.Order, 
 	return nil
 }
 
-func (r *OrderRepository) GetByID(ctx context.Context, orderID string) (*domain.Order, error) {
-	db := getDB(ctx, r.pool)
-	query := `
-		SELECT id, cart_id, total_amount, status, created_at, paid_at, expires_at
-		FROM orders
-		WHERE id = $1
-	`
+func scanOrderRow(row pgx.Row) (*domain.Order, error) {
 	var o domain.Order
 	var statusStr string
-	err := db.QueryRow(ctx, query, orderID).Scan(
-		&o.ID, &o.CartID, &o.TotalAmount, &statusStr, &o.CreatedAt, &o.PaidAt, &o.ExpiresAt,
+	err := row.Scan(
+		&o.ID, &o.CartID, &o.IdempotencyKey, &o.TotalAmount, &statusStr, &o.CreatedAt, &o.PaidAt, &o.ExpiresAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -63,6 +71,26 @@ func (r *OrderRepository) GetByID(ctx context.Context, orderID string) (*domain.
 	}
 	o.Status = domain.OrderStatus(statusStr)
 	return &o, nil
+}
+
+func (r *OrderRepository) GetByID(ctx context.Context, orderID string) (*domain.Order, error) {
+	db := getDB(ctx, r.pool)
+	query := `
+		SELECT id, cart_id, COALESCE(idempotency_key, ''), total_amount, status, created_at, paid_at, expires_at
+		FROM orders
+		WHERE id = $1
+	`
+	return scanOrderRow(db.QueryRow(ctx, query, orderID))
+}
+
+func (r *OrderRepository) GetByIdempotencyKey(ctx context.Context, key string) (*domain.Order, error) {
+	db := getDB(ctx, r.pool)
+	query := `
+		SELECT id, cart_id, COALESCE(idempotency_key, ''), total_amount, status, created_at, paid_at, expires_at
+		FROM orders
+		WHERE idempotency_key = $1
+	`
+	return scanOrderRow(db.QueryRow(ctx, query, key))
 }
 
 func (r *OrderRepository) GetWithItems(ctx context.Context, orderID string) (*domain.Order, []domain.OrderItem, error) {
