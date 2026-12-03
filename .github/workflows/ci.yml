@@ -11,6 +11,9 @@ concurrency:
 
 jobs:
   db-verify:
+    outputs:
+      backend: ${{ steps.sources.outputs.backend }}
+      frontend: ${{ steps.sources.outputs.frontend }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -28,16 +31,22 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
-      - name: Apply schema and seed SQL
+      - id: sources
+        run: |
+          echo "backend=$(test -f backend/go.mod && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "frontend=$(test -f frontend/package.json && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Apply schema, seed, and migration SQL
         env:
           PGPASSWORD: ci_password
         run: |
-          psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f infra/migrations/001_schema.sql
-          psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f infra/migrations/002_seed.sql
-          psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f infra/migrations/003_checkout_idempotency.sql
+          for f in infra/migrations/*.sql; do
+            echo "Applying $f..."
+            psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f "$f"
+          done
 
   backend-verify:
-    if: hashFiles('backend/go.mod') != ''
+    needs: db-verify
+    if: needs.db-verify.outputs.backend == 'true'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -65,8 +74,9 @@ jobs:
           DATABASE_URL: postgres://postgres:ci_password@localhost:5432/smart_checkout?sslmode=disable
         run: go test -v -race ./...
 
-  mobile-verify:
-    if: hashFiles('mobile/package.json') != ''
+  frontend-verify:
+    needs: db-verify
+    if: needs.db-verify.outputs.frontend == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,9 +84,9 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: mobile/package-lock.json
-      - name: Install, lint, and test mobile
-        working-directory: mobile
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install and test frontend
+        working-directory: frontend
         run: |
           npm ci
           npm test -- --passWithNoTests
