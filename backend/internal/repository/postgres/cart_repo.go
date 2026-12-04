@@ -12,6 +12,8 @@ import (
 	"smart-self-checkout/internal/domain"
 )
 
+const defaultCartRandomBytes = 4
+
 type CartRepository struct {
 	pool *pgxpool.Pool
 }
@@ -21,7 +23,7 @@ func NewCartRepository(pool *pgxpool.Pool) *CartRepository {
 }
 
 func generateID(prefix string) string {
-	b := make([]byte, 4)
+	b := make([]byte, defaultCartRandomBytes)
 	_, _ = rand.Read(b)
 	return fmt.Sprintf("%s-%s", prefix, hex.EncodeToString(b))
 }
@@ -31,11 +33,11 @@ func (r *CartRepository) CreateCart(ctx context.Context, storeID string) (*domai
 	cartID := generateID(domain.DefaultCartIDPrefix)
 	query := `
 		INSERT INTO carts (id, store_id, status)
-		VALUES ($1, $2, 'ACTIVE')
+		VALUES ($1, $2, $3)
 		RETURNING id, store_id, status, created_at
 	`
 	var c domain.Cart
-	err := db.QueryRow(ctx, query, cartID, storeID).Scan(&c.ID, &c.StoreID, &c.Status, &c.CreatedAt)
+	err := db.QueryRow(ctx, query, cartID, storeID, string(domain.CartStatusActive)).Scan(&c.ID, &c.StoreID, &c.Status, &c.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +82,7 @@ func (r *CartRepository) getCartSummary(ctx context.Context, cartID string, forU
 
 	db := getDB(ctx, r.pool)
 	query := `
-		SELECT ci.cart_id, ci.barcode, p.name, p.price, ci.quantity, (p.price * ci.quantity) AS subtotal, COALESCE(p.image_url, '')
+		SELECT ci.cart_id, ci.barcode, p.name, p.price, ci.quantity, (p.price * ci.quantity) AS subtotal, COALESCE(p.image_url, ''), p.is_active
 		FROM cart_items ci
 		JOIN products p ON ci.barcode = p.barcode
 		WHERE ci.cart_id = $1
@@ -96,7 +98,7 @@ func (r *CartRepository) getCartSummary(ctx context.Context, cartID string, forU
 	var total int
 	for rows.Next() {
 		var it domain.CartItem
-		if err := rows.Scan(&it.CartID, &it.Barcode, &it.Name, &it.UnitPrice, &it.Quantity, &it.Subtotal, &it.ImageURL); err != nil {
+		if err := rows.Scan(&it.CartID, &it.Barcode, &it.Name, &it.UnitPrice, &it.Quantity, &it.Subtotal, &it.ImageURL, &it.IsActive); err != nil {
 			return nil, err
 		}
 		total += it.Subtotal
@@ -167,14 +169,33 @@ func (r *CartRepository) UpdateCartStatus(ctx context.Context, cartID string, st
 
 // MarkCartCheckedOut chuyển giỏ hàng từ ACTIVE sang CHECKED_OUT có điều kiện nguyên tử
 func (r *CartRepository) MarkCartCheckedOut(ctx context.Context, cartID string) error {
+	return r.transitionFromActive(ctx, cartID, domain.CartStatusCheckedOut, domain.ErrCartCheckedOut)
+}
+
+// MarkCartAbandoned chuyển giỏ hàng từ ACTIVE sang ABANDONED có điều kiện nguyên tử
+func (r *CartRepository) MarkCartAbandoned(ctx context.Context, cartID string) error {
+	return r.transitionFromActive(ctx, cartID, domain.CartStatusAbandoned, domain.ErrCartAbandoned)
+}
+
+func (r *CartRepository) transitionFromActive(ctx context.Context, cartID string, nextStatus domain.CartStatus, fallbackErr error) error {
 	db := getDB(ctx, r.pool)
 	query := `UPDATE carts SET status = $2 WHERE id = $1 AND status = $3`
-	cmdTag, err := db.Exec(ctx, query, cartID, string(domain.CartStatusCheckedOut), string(domain.CartStatusActive))
+	cmdTag, err := db.Exec(ctx, query, cartID, string(nextStatus), string(domain.CartStatusActive))
 	if err != nil {
 		return err
 	}
 	if cmdTag.RowsAffected() == 0 {
-		return domain.ErrCartCheckedOut
+		cart, getErr := r.GetCart(ctx, cartID)
+		if getErr != nil {
+			return getErr
+		}
+		if cart.Status == domain.CartStatusCheckedOut {
+			return domain.ErrCartCheckedOut
+		}
+		if cart.Status == domain.CartStatusAbandoned {
+			return domain.ErrCartAbandoned
+		}
+		return fallbackErr
 	}
 	return nil
 }

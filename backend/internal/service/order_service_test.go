@@ -88,6 +88,20 @@ func (m *mockOrderRepo) UpdateStatus(ctx context.Context, orderID string, status
 	return domain.ErrOrderNotFound
 }
 
+func (m *mockOrderRepo) MarkExpiredIfPending(ctx context.Context, orderID string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	o, ok := m.orders[orderID]
+	if !ok {
+		return false, nil
+	}
+	if o.Status != domain.StatusPending {
+		return false, nil
+	}
+	o.Status = domain.StatusExpired
+	return true, nil
+}
+
 func (m *mockOrderRepo) GetExpiredPendingOrders(ctx context.Context, now time.Time, limit int) ([]*domain.Order, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -276,175 +290,83 @@ func TestOrderService_SimulatePaymentWithAuditTrail(t *testing.T) {
 
 	// Payment transaction must be recorded for audit trail
 	simTxID := "SIM-" + checkoutRes.OrderID
-	exists, err := payRepo.ExistsByTransactionID(ctx, simTxID)
-	if err != nil || !exists {
-		t.Errorf("expected payment_transactions record for %s", simTxID)
+	txRec, err := payRepo.GetByTransactionID(ctx, simTxID)
+	if err != nil || txRec == nil || txRec.OrderID != checkoutRes.OrderID {
+		t.Errorf("expected payment_transactions record for %s, got tx=%+v err=%v", simTxID, txRec, err)
 	}
+}
+
+func newOrderTestEnv(withPayRepo bool) (*service.OrderService, *mockOrderRepo, *mockCartRepo, *mockProductRepo, *mockPaymentRepo) {
+	pRepo := defaultTestProducts()
+	cRepo := newMockCartRepo()
+	oRepo := newMockOrderRepo()
+	payRepo := newMockPaymentRepo()
+	var opts []service.OrderServiceOption
+	if withPayRepo {
+		opts = append(opts, service.WithPaymentRepo(payRepo))
+	}
+	svc := service.NewOrderService(oRepo, cRepo, pRepo, &mockVietQRAdapter{}, &mockTxManager{}, "test-secret", opts...)
+	return svc, oRepo, cRepo, pRepo, payRepo
 }
 
 func TestOrderService_Checkout_InvalidCartStatus(t *testing.T) {
 	ctx := context.Background()
-
-	pRepo := &mockProductRepo{
-		products: map[string]*domain.Product{
-			"8934588012112": {
-				Barcode: "8934588012112",
-				Name:    "Trà Xanh Không Độ",
-				Price:   10000,
-				Stock:   10,
-			},
-		},
-	}
-	cRepo := newMockCartRepo()
+	orderSvc, _, cRepo, _, _ := newOrderTestEnv(true)
 	_, _ = cRepo.CreateCart(ctx, "STORE-01")
 	_ = cRepo.AddItem(ctx, "CRT-test", "8934588012112", 2)
 
-	oRepo := newMockOrderRepo()
-	payRepo := newMockPaymentRepo()
-	txMgr := &mockTxManager{}
-	vietqr := &mockVietQRAdapter{}
-
-	orderSvc := service.NewOrderService(
-		oRepo, cRepo, pRepo, vietqr, txMgr, "test-secret",
-		service.WithPaymentRepo(payRepo),
-	)
-
-	// First checkout should succeed
-	_, err := orderSvc.Checkout(ctx, "CRT-test", "")
-	if err != nil {
+	if _, err := orderSvc.Checkout(ctx, "CRT-test", ""); err != nil {
 		t.Fatalf("First Checkout failed: %v", err)
 	}
-
-	// Second checkout on same cart (already CHECKED_OUT) must fail with ErrCartCheckedOut
-	_, err = orderSvc.Checkout(ctx, "CRT-test", "")
-	if err != domain.ErrCartCheckedOut {
+	if _, err := orderSvc.Checkout(ctx, "CRT-test", ""); err != domain.ErrCartCheckedOut {
 		t.Fatalf("expected ErrCartCheckedOut on checked out cart, got %v", err)
 	}
-
-	// Checkout on ABANDONED cart must fail with ErrCartAbandoned
 	cRepo.carts["CRT-test"].Status = domain.CartStatusAbandoned
-	_, err = orderSvc.Checkout(ctx, "CRT-test", "")
-	if err != domain.ErrCartAbandoned {
+	if _, err := orderSvc.Checkout(ctx, "CRT-test", ""); err != domain.ErrCartAbandoned {
 		t.Fatalf("expected ErrCartAbandoned on abandoned cart, got %v", err)
 	}
 }
 
 func TestOrderService_CancelOrderAndSimulateEdgeCases(t *testing.T) {
 	ctx := context.Background()
+	orderSvc, oRepo, _, _, _ := newOrderTestEnv(true)
+	seedOrder(oRepo, "ORD-EXPIRED", "CRT-1", 10000, domain.StatusPending, -5*time.Minute)
+	seedOrder(oRepo, "ORD-CANCELLED", "CRT-2", 10000, domain.StatusCancelled, 5*time.Minute)
 
-	pRepo := &mockProductRepo{
-		products: map[string]*domain.Product{
-			"8934588012112": {
-				Barcode: "8934588012112",
-				Name:    "Trà Xanh Không Độ",
-				Price:   10000,
-				Stock:   10,
-			},
-		},
-	}
-	cRepo := newMockCartRepo()
-	oRepo := newMockOrderRepo()
-	payRepo := newMockPaymentRepo()
-	txMgr := &mockTxManager{}
-	vietqr := &mockVietQRAdapter{}
-
-	orderSvc := service.NewOrderService(
-		oRepo, cRepo, pRepo, vietqr, txMgr, "test-secret",
-		service.WithPaymentRepo(payRepo),
-	)
-
-	// 1. Order expired before cancellation
-	oRepo.orders["ORD-EXPIRED"] = &domain.Order{
-		ID:          "ORD-EXPIRED",
-		CartID:      "CRT-1",
-		TotalAmount: 10000,
-		Status:      domain.StatusPending,
-		CreatedAt:   time.Now().Add(-10 * time.Minute),
-		ExpiresAt:   time.Now().Add(-5 * time.Minute),
-	}
-	err := orderSvc.CancelOrder(ctx, "ORD-EXPIRED")
-	if err != domain.ErrOrderExpired {
+	if err := orderSvc.CancelOrder(ctx, "ORD-EXPIRED"); err != domain.ErrOrderExpired {
 		t.Fatalf("expected ErrOrderExpired when cancelling expired order, got %v", err)
 	}
-
-	// 2. SimulatePayment on CANCELLED order must fail
-	oRepo.orders["ORD-CANCELLED"] = &domain.Order{
-		ID:          "ORD-CANCELLED",
-		CartID:      "CRT-2",
-		TotalAmount: 10000,
-		Status:      domain.StatusCancelled,
-		CreatedAt:   time.Now(),
-		ExpiresAt:   time.Now().Add(5 * time.Minute),
+	if oRepo.orders["ORD-EXPIRED"].Status != domain.StatusExpired {
+		t.Errorf("expected ORD-EXPIRED status updated to EXPIRED, got %s", oRepo.orders["ORD-EXPIRED"].Status)
 	}
-	_, err = orderSvc.SimulatePayment(ctx, "ORD-CANCELLED")
-	if err == nil {
-		t.Fatalf("expected error when simulating payment for cancelled order, got nil")
+	if _, err := orderSvc.SimulatePayment(ctx, "ORD-CANCELLED"); !errors.Is(err, domain.ErrInvalidOrderState) {
+		t.Fatalf("expected ErrInvalidOrderState when simulating cancelled order, got %v", err)
 	}
 }
 
 func TestOrderService_Checkout_Idempotency(t *testing.T) {
 	ctx := context.Background()
-	pRepo := &mockProductRepo{
-		products: map[string]*domain.Product{
-			"8934588012112": {
-				Barcode: "8934588012112",
-				Name:    "Trà Xanh Không Độ",
-				Price:   10000,
-				Stock:   50,
-			},
-		},
-	}
-	cRepo := newMockCartRepo()
+	orderSvc, oRepo, cRepo, _, _ := newOrderTestEnv(false)
 	cart1, _ := cRepo.CreateCart(ctx, "STORE-01")
 	_ = cRepo.AddItem(ctx, cart1.ID, "8934588012112", 2)
-
 	cart2, _ := cRepo.CreateCart(ctx, "STORE-01")
 	_ = cRepo.AddItem(ctx, cart2.ID, "8934588012112", 1)
 
-	oRepo := newMockOrderRepo()
-	txMgr := &mockTxManager{}
-	vietqr := &mockVietQRAdapter{}
-	orderSvc := service.NewOrderService(oRepo, cRepo, pRepo, vietqr, txMgr, "test-secret")
-
-	// 1. Initial checkout with Idempotency-Key
 	first, err := orderSvc.Checkout(ctx, cart1.ID, "idemp-key-001")
-	if err != nil {
-		t.Fatalf("initial checkout failed: %v", err)
+	if err != nil || first.IsReplay {
+		t.Fatalf("initial checkout failed: err=%v res=%+v", err, first)
 	}
-	if first.IsReplay {
-		t.Errorf("expected IsReplay=false on first checkout")
-	}
-
-	// 2. Retry with same Idempotency-Key and same cart_id -> returns original order
 	retry, err := orderSvc.Checkout(ctx, cart1.ID, "idemp-key-001")
-	if err != nil {
-		t.Fatalf("idempotent retry failed: %v", err)
+	if err != nil || !retry.IsReplay || retry.OrderID != first.OrderID || retry.TotalAmount != first.TotalAmount || len(oRepo.orders) != 1 {
+		t.Fatalf("idempotent retry mismatch: err=%v retry=%+v count=%d", err, retry, len(oRepo.orders))
 	}
-	if !retry.IsReplay {
-		t.Errorf("expected IsReplay=true on retry")
-	}
-	if retry.OrderID != first.OrderID || retry.TotalAmount != first.TotalAmount {
-		t.Errorf("expected same order (%s, %d), got (%s, %d)", first.OrderID, first.TotalAmount, retry.OrderID, retry.TotalAmount)
-	}
-	if len(oRepo.orders) != 1 {
-		t.Errorf("expected 1 order in repo, got %d", len(oRepo.orders))
-	}
-
-	// 3. Reusing same Idempotency-Key for a different cart_id -> ErrIdempotencyKeyConflict
-	_, err = orderSvc.Checkout(ctx, cart2.ID, "idemp-key-001")
-	if !errors.Is(err, domain.ErrIdempotencyKeyConflict) {
+	if _, err := orderSvc.Checkout(ctx, cart2.ID, "idemp-key-001"); !errors.Is(err, domain.ErrIdempotencyKeyConflict) {
 		t.Errorf("expected ErrIdempotencyKeyConflict, got %v", err)
 	}
-
-	// 4. Different Idempotency-Key on already CHECKED_OUT cart1 -> ErrCartCheckedOut
-	_, err = orderSvc.Checkout(ctx, cart1.ID, "idemp-key-002")
-	if !errors.Is(err, domain.ErrCartCheckedOut) {
+	if _, err := orderSvc.Checkout(ctx, cart1.ID, "idemp-key-002"); !errors.Is(err, domain.ErrCartCheckedOut) {
 		t.Errorf("expected ErrCartCheckedOut, got %v", err)
 	}
-
-	// 5. Oversized Idempotency-Key -> ErrInvalidIdempotencyKey
-	_, err = orderSvc.Checkout(ctx, cart2.ID, strings.Repeat("x", domain.DefaultMaxIdempotencyKeyLen+1))
-	if !errors.Is(err, domain.ErrInvalidIdempotencyKey) {
+	if _, err := orderSvc.Checkout(ctx, cart2.ID, strings.Repeat("x", domain.DefaultMaxIdempotencyKeyLen+1)); !errors.Is(err, domain.ErrInvalidIdempotencyKey) {
 		t.Errorf("expected ErrInvalidIdempotencyKey, got %v", err)
 	}
 }
@@ -580,5 +502,153 @@ func TestOrderService_Checkout_EmptyKeyMultipleCarts(t *testing.T) {
 	}
 	if res1.OrderID == res2.OrderID {
 		t.Errorf("expected distinct order IDs for distinct carts")
+	}
+}
+
+type commitTrackingTxManager struct {
+	committed bool
+	rolled    bool
+}
+
+func (m *commitTrackingTxManager) ExecTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	if err := fn(ctx); err != nil {
+		m.rolled = true
+		return err
+	}
+	m.committed = true
+	return nil
+}
+
+func TestOrderService_CancelExpiredCommitsTransaction(t *testing.T) {
+	ctx := context.Background()
+	oRepo := newMockOrderRepo()
+	seedOrder(oRepo, "ORD-EXP-TX", "CRT-EXP-TX", 10000, domain.StatusPending, -1*time.Minute)
+
+	txMgr := &commitTrackingTxManager{}
+	orderSvc := service.NewOrderService(oRepo, newMockCartRepo(), &mockProductRepo{}, &mockVietQRAdapter{}, txMgr, "test-secret")
+
+	err := orderSvc.CancelOrder(ctx, "ORD-EXP-TX")
+	if !errors.Is(err, domain.ErrOrderExpired) {
+		t.Fatalf("expected ErrOrderExpired, got %v", err)
+	}
+	if !txMgr.committed || txMgr.rolled || oRepo.orders["ORD-EXP-TX"].Status != domain.StatusExpired {
+		t.Errorf("expected committed EXPIRED status, got committed=%v rolled=%v status=%s", txMgr.committed, txMgr.rolled, oRepo.orders["ORD-EXP-TX"].Status)
+	}
+}
+
+func TestOrderService_AdditionalEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	orderSvc, _, cRepo, pRepo, _ := newOrderTestEnv(false)
+	pRepo.products["8934588012112"].Stock = 10
+
+	// 1. Checkout missing cart -> ErrCartNotFound; empty cart -> ErrCartEmpty
+	if _, err := orderSvc.Checkout(ctx, "CRT-NOPE", ""); !errors.Is(err, domain.ErrCartNotFound) {
+		t.Errorf("expected ErrCartNotFound, got %v", err)
+	}
+	emptyCart, _ := cRepo.CreateCart(ctx, "STORE-01")
+	if _, err := orderSvc.Checkout(ctx, emptyCart.ID, ""); !errors.Is(err, domain.ErrCartEmpty) {
+		t.Errorf("expected ErrCartEmpty, got %v", err)
+	}
+
+	// 2. Whitespace-only Idempotency-Key treated as empty across two carts; 128-char key passes
+	c1, _ := cRepo.CreateCart(ctx, "STORE-01")
+	_ = cRepo.AddItem(ctx, c1.ID, "8934588012112", 1)
+	c2, _ := cRepo.CreateCart(ctx, "STORE-01")
+	_ = cRepo.AddItem(ctx, c2.ID, "8934588012112", 1)
+
+	r1, err := orderSvc.Checkout(ctx, c1.ID, "   ")
+	if err != nil {
+		t.Fatalf("expected whitespace key checkout on c1 to succeed, got %v", err)
+	}
+	r2, err := orderSvc.Checkout(ctx, c2.ID, "   ")
+	if err != nil || r2.OrderID == r1.OrderID {
+		t.Fatalf("expected separate order on c2 with whitespace key, got err=%v r2=%+v", err, r2)
+	}
+
+	c3, _ := cRepo.CreateCart(ctx, "STORE-01")
+	_ = cRepo.AddItem(ctx, c3.ID, "8934588012112", 1)
+	key128 := strings.Repeat("K", domain.DefaultMaxIdempotencyKeyLen)
+	r3, err := orderSvc.Checkout(ctx, c3.ID, key128)
+	if err != nil {
+		t.Fatalf("expected 128-char key to succeed, got %v", err)
+	}
+
+	// 3. Fallback SimulatePayment (without paymentFulfiller): PAID + idempotent retry + EXPIRED + missing order
+	payResp, err := orderSvc.SimulatePayment(ctx, r3.OrderID)
+	if err != nil || payResp.Status != domain.StatusPaid || payResp.Receipt == nil {
+		t.Fatalf("expected fallback SimulatePayment to succeed with receipt, got err=%v resp=%+v", err, payResp)
+	}
+	if pRepo.products["8934588012112"].Stock != 9 {
+		t.Errorf("expected stock decremented to 9, got %d", pRepo.products["8934588012112"].Stock)
+	}
+	// Idempotent retry on already PAID order does not decrement stock again
+	if _, err := orderSvc.SimulatePayment(ctx, r3.OrderID); err != nil {
+		t.Fatalf("expected idempotent SimulatePayment on PAID order to succeed, got %v", err)
+	}
+	if pRepo.products["8934588012112"].Stock != 9 {
+		t.Errorf("expected stock still 9, got %d", pRepo.products["8934588012112"].Stock)
+	}
+
+	// Replay Checkout with key128 after order is PAID -> returns PAID status
+	replayPaid, err := orderSvc.Checkout(ctx, c3.ID, key128)
+	if err != nil || !replayPaid.IsReplay || replayPaid.OrderID != r3.OrderID || replayPaid.Status != domain.StatusPaid {
+		t.Errorf("expected PAID replay result, got err=%v res=%+v", err, replayPaid)
+	}
+
+	// 4. CancelOrder edge cases: PAID -> ErrInvalidOrderState; missing -> ErrOrderNotFound; valid PENDING -> CANCELLED then retry CancelOrder -> ErrInvalidOrderState
+	if err := orderSvc.CancelOrder(ctx, r3.OrderID); !errors.Is(err, domain.ErrInvalidOrderState) {
+		t.Errorf("expected ErrInvalidOrderState cancelling PAID order, got %v", err)
+	}
+	if err := orderSvc.CancelOrder(ctx, "ORD-MISSING"); !errors.Is(err, domain.ErrOrderNotFound) {
+		t.Errorf("expected ErrOrderNotFound, got %v", err)
+	}
+	if err := orderSvc.CancelOrder(ctx, r1.OrderID); err != nil {
+		t.Fatalf("expected CancelOrder on PENDING order to succeed, got %v", err)
+	}
+	if err := orderSvc.CancelOrder(ctx, r1.OrderID); !errors.Is(err, domain.ErrInvalidOrderState) {
+		t.Errorf("expected ErrInvalidOrderState on repeat cancel, got %v", err)
+	}
+
+	// 5. GetStatus on missing order -> ErrOrderNotFound; on PAID order -> includes ExitQR
+	if _, err := orderSvc.GetStatus(ctx, "ORD-MISSING"); !errors.Is(err, domain.ErrOrderNotFound) {
+		t.Errorf("expected ErrOrderNotFound on GetStatus, got %v", err)
+	}
+	st, err := orderSvc.GetStatus(ctx, r3.OrderID)
+	if err != nil || st.Status != domain.StatusPaid || st.Receipt == nil || st.Receipt.ExitQRPayload == "" {
+		t.Errorf("expected PAID status with receipt, got err=%v st=%+v", err, st)
+	}
+
+	// 6. Fallback SimulatePayment retry returns IDENTICAL ExitQR (using PaidAt, not new time.Now)
+	time.Sleep(1100 * time.Millisecond) // crosses 1s RFC3339 boundary to catch time.Now() vs PaidAt bug
+	payResp2, err := orderSvc.SimulatePayment(ctx, r3.OrderID)
+	if err != nil || payResp2.Receipt == nil || payResp2.Receipt.ExitQRPayload != payResp.Receipt.ExitQRPayload {
+		t.Errorf("expected identical ExitQR on SimulatePayment retry: first=%q second=%v err=%v", payResp.Receipt.ExitQRPayload, payResp2.Receipt, err)
+	}
+
+	// 7. 100 multi-byte UTF-8 runes (200 bytes <= 128 chars) Idempotency-Key succeeds
+	c4, _ := cRepo.CreateCart(ctx, "STORE-01")
+	_ = cRepo.AddItem(ctx, c4.ID, "8934588012112", 1)
+	uniKey100 := strings.Repeat("Ă", 100)
+	if _, err := orderSvc.Checkout(ctx, c4.ID, uniKey100); err != nil {
+		t.Errorf("expected 100-rune UTF-8 Idempotency-Key to succeed, got %v", err)
+	}
+
+	// 8. Checkout blocks deactivated item and WithOrderIDPrefix trims whitespace
+	c5, _ := cRepo.CreateCart(ctx, "STORE-01")
+	_ = cRepo.AddItem(ctx, c5.ID, "8934588012112", 1)
+	cRepo.mu.Lock()
+	cRepo.inactive["8934588012112"] = true
+	cRepo.mu.Unlock()
+	if _, err := orderSvc.Checkout(ctx, c5.ID, ""); !errors.Is(err, domain.ErrProductInactive) {
+		t.Errorf("expected ErrProductInactive on Checkout for deactivated item, got %v", err)
+	}
+
+	cRepo.mu.Lock()
+	cRepo.inactive["8934588012112"] = false
+	cRepo.mu.Unlock()
+	spacePrefixSvc := service.NewOrderService(newMockOrderRepo(), cRepo, pRepo, &mockVietQRAdapter{}, &mockTxManager{}, "test-secret", service.WithOrderIDPrefix("   "))
+	resSpace, err := spacePrefixSvc.Checkout(ctx, c5.ID, "")
+	if err != nil || !strings.HasPrefix(resSpace.OrderID, domain.DefaultOrderIDPrefix+"-") {
+		t.Errorf("expected default prefix %s when whitespace prefix provided, got err=%v id=%v", domain.DefaultOrderIDPrefix, err, resSpace)
 	}
 }

@@ -14,8 +14,9 @@ const (
 )
 
 const (
-	DefaultCartIDPrefix = "CRT"
-	DefaultStoreID      = "STORE-01"
+	DefaultCartIDPrefix  = "CRT"
+	DefaultStoreID       = "STORE-01"
+	DefaultMaxStoreIDLen = 32
 )
 
 type Cart struct {
@@ -33,6 +34,7 @@ type CartItem struct {
 	Quantity  int    `json:"quantity"`
 	Subtotal  int    `json:"subtotal"` // unit_price * quantity
 	ImageURL  string `json:"image_url,omitempty"`
+	IsActive  bool   `json:"-"`
 }
 
 type CartSummary struct {
@@ -53,4 +55,5 @@ type CartRepository interface {
 	RemoveItem(ctx context.Context, cartID string, barcode string) error
 	UpdateCartStatus(ctx context.Context, cartID string, status CartStatus) error
 	MarkCartCheckedOut(ctx context.Context, cartID string) error
+	MarkCartAbandoned(ctx context.Context, cartID string) error
 }

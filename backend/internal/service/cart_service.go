@@ -3,6 +3,9 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
+	"strings"
+	"unicode/utf8"
 
 	"smart-self-checkout/internal/domain"
 )
@@ -18,9 +21,17 @@ func WithDefaultStoreID(storeID string) CartServiceOption {
 	}
 }
 
+// WithCartTxManager gắn TxManager để thao tác thêm/sửa item giỏ hàng chạy nguyên tử trong transaction
+func WithCartTxManager(txManager domain.TxManager) CartServiceOption {
+	return func(s *CartService) {
+		s.txManager = txManager
+	}
+}
+
 type CartService struct {
 	cartRepo       domain.CartRepository
 	productRepo    domain.ProductRepository
+	txManager      domain.TxManager
 	defaultStoreID string
 }
 
@@ -41,8 +52,12 @@ func NewCartService(
 }
 
 func (s *CartService) CreateCart(ctx context.Context, storeID string) (*domain.CartSummary, error) {
+	storeID = strings.TrimSpace(storeID)
 	if storeID == "" {
 		storeID = s.defaultStoreID
+	}
+	if utf8.RuneCountInString(storeID) > domain.DefaultMaxStoreIDLen {
+		return nil, domain.ErrInvalidStoreID
 	}
 	cart, err := s.cartRepo.CreateCart(ctx, storeID)
 	if err != nil {
@@ -58,23 +73,84 @@ func (s *CartService) CreateCart(ctx context.Context, storeID string) (*domain.C
 	}, nil
 }
 
-func (s *CartService) ensureCartActive(ctx context.Context, cartID string) error {
-	cart, err := s.cartRepo.GetCart(ctx, cartID)
+func (s *CartService) execInTx(ctx context.Context, fn func(txCtx context.Context) error) error {
+	if s.txManager != nil {
+		return s.txManager.ExecTx(ctx, fn)
+	}
+	return fn(ctx)
+}
+
+func (s *CartService) ensureCartActiveSummary(ctx context.Context, cartID string) (*domain.CartSummary, error) {
+	var (
+		summary *domain.CartSummary
+		err     error
+	)
+	if s.txManager != nil {
+		summary, err = s.cartRepo.GetCartSummaryForUpdate(ctx, cartID)
+	} else {
+		summary, err = s.cartRepo.GetCartSummary(ctx, cartID)
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if cart.Status == domain.CartStatusCheckedOut {
-		return domain.ErrCartCheckedOut
+	if summary.Status == domain.CartStatusCheckedOut {
+		return nil, domain.ErrCartCheckedOut
 	}
-	if cart.Status != domain.CartStatusActive {
-		return domain.ErrCartAbandoned
+	if summary.Status != domain.CartStatusActive {
+		return nil, domain.ErrCartAbandoned
+	}
+	return summary, nil
+}
+
+// validateCartOverflow kiểm tra tràn số INT4 (PostgreSQL INT) trước khi ghi cart_items
+func validateCartOverflow(summary *domain.CartSummary, barcode string, unitPrice int, targetQty int64) error {
+	if targetQty > int64(math.MaxInt32) {
+		return domain.ErrCartOverflow
+	}
+	price64 := int64(unitPrice)
+	if price64 > 0 && targetQty > int64(math.MaxInt32)/price64 {
+		return domain.ErrCartOverflow
+	}
+	newSubtotal := price64 * targetQty
+
+	var otherTotal int64
+	for _, it := range summary.Items {
+		if it.Barcode == barcode {
+			continue
+		}
+		otherTotal += int64(it.Subtotal)
+	}
+	if otherTotal+newSubtotal > int64(math.MaxInt32) {
+		return domain.ErrCartOverflow
 	}
 	return nil
+}
+
+func (s *CartService) mutateCart(ctx context.Context, cartID string, fn func(txCtx context.Context, summary *domain.CartSummary) error) (*domain.CartSummary, error) {
+	var updated *domain.CartSummary
+	err := s.execInTx(ctx, func(txCtx context.Context) error {
+		summary, err := s.ensureCartActiveSummary(txCtx, cartID)
+		if err != nil {
+			return err
+		}
+		if err := fn(txCtx, summary); err != nil {
+			return err
+		}
+		updated, err = s.cartRepo.GetCartSummary(txCtx, cartID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 func (s *CartService) AddItem(ctx context.Context, cartID, barcode string, quantity int) (*domain.CartSummary, error) {
 	if quantity <= 0 {
 		quantity = 1
+	}
+	if int64(quantity) > int64(math.MaxInt32) {
+		return nil, domain.ErrCartOverflow
 	}
 
 	product, err := s.productRepo.GetByBarcode(ctx, barcode)
@@ -85,44 +161,64 @@ func (s *CartService) AddItem(ctx context.Context, cartID, barcode string, quant
 		return nil, domain.ErrProductInactive
 	}
 
-	if err := s.ensureCartActive(ctx, cartID); err != nil {
-		return nil, err
-	}
-
-	if err := s.cartRepo.AddItem(ctx, cartID, barcode, quantity); err != nil {
-		return nil, err
-	}
-
-	return s.cartRepo.GetCartSummary(ctx, cartID)
+	return s.mutateCart(ctx, cartID, func(txCtx context.Context, summary *domain.CartSummary) error {
+		var existingQty int64
+		for _, it := range summary.Items {
+			if it.Barcode == barcode {
+				existingQty = int64(it.Quantity)
+				break
+			}
+		}
+		if err := validateCartOverflow(summary, barcode, product.Price, existingQty+int64(quantity)); err != nil {
+			return err
+		}
+		return s.cartRepo.AddItem(txCtx, cartID, barcode, quantity)
+	})
 }
 
 func (s *CartService) UpdateItemQuantity(ctx context.Context, cartID, barcode string, quantity int) (*domain.CartSummary, error) {
-	if err := s.ensureCartActive(ctx, cartID); err != nil {
-		return nil, err
+	if quantity > 0 && int64(quantity) > int64(math.MaxInt32) {
+		return nil, domain.ErrCartOverflow
 	}
 
-	if err := s.cartRepo.UpdateItemQuantity(ctx, cartID, barcode, quantity); err != nil {
-		return nil, err
-	}
-
-	return s.cartRepo.GetCartSummary(ctx, cartID)
+	return s.mutateCart(ctx, cartID, func(txCtx context.Context, summary *domain.CartSummary) error {
+		if quantity > 0 {
+			var found bool
+			var unitPrice int
+			var isActive bool
+			for _, it := range summary.Items {
+				if it.Barcode == barcode {
+					found = true
+					unitPrice = it.UnitPrice
+					isActive = it.IsActive
+					break
+				}
+			}
+			if !found {
+				return domain.ErrNotFound
+			}
+			if !isActive {
+				return domain.ErrProductInactive
+			}
+			if err := validateCartOverflow(summary, barcode, unitPrice, int64(quantity)); err != nil {
+				return err
+			}
+		}
+		return s.cartRepo.UpdateItemQuantity(txCtx, cartID, barcode, quantity)
+	})
 }
 
 func (s *CartService) RemoveItem(ctx context.Context, cartID, barcode string) (*domain.CartSummary, error) {
-	if err := s.ensureCartActive(ctx, cartID); err != nil {
-		return nil, err
-	}
-
-	if err := s.cartRepo.RemoveItem(ctx, cartID, barcode); err != nil {
-		return nil, err
-	}
-
-	return s.cartRepo.GetCartSummary(ctx, cartID)
+	return s.mutateCart(ctx, cartID, func(txCtx context.Context, _ *domain.CartSummary) error {
+		return s.cartRepo.RemoveItem(txCtx, cartID, barcode)
+	})
 }
 
 func (s *CartService) AbandonCart(ctx context.Context, cartID string) error {
-	if err := s.ensureCartActive(ctx, cartID); err != nil {
-		return err
-	}
-	return s.cartRepo.UpdateCartStatus(ctx, cartID, domain.CartStatusAbandoned)
+	return s.execInTx(ctx, func(txCtx context.Context) error {
+		if _, err := s.ensureCartActiveSummary(txCtx, cartID); err != nil {
+			return err
+		}
+		return s.cartRepo.MarkCartAbandoned(txCtx, cartID)
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -39,7 +40,10 @@ func main() {
 	defer pool.Close()
 
 	if err := pool.Ping(ctx); err != nil {
-		log.Printf("WARNING: Cannot ping database at %s: %v (running with limited capability)", cfg.DatabaseURL, err)
+		if cfg.IsStrict() {
+			log.Fatalf("Database ping failed in strict mode: %v", err)
+		}
+		log.Printf("WARNING: Cannot ping database at %s: %v (running with limited capability)", redactDatabaseURL(cfg.DatabaseURL), err)
 	} else {
 		log.Println("PostgreSQL connection pool healthy and ready.")
 	}
@@ -63,6 +67,7 @@ func main() {
 		cartRepo,
 		productRepo,
 		service.WithDefaultStoreID(cfg.DefaultStoreID),
+		service.WithCartTxManager(txManager),
 	)
 	paymentService := service.NewPaymentService(
 		orderRepo,
@@ -128,5 +133,14 @@ func main() {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Fatalf("Server shutdown failed: %v", err)
 	}
+	ttlWorker.Wait()
 	log.Println("Server gracefully stopped.")
+}
+
+func redactDatabaseURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[redacted]"
+	}
+	return u.Redacted()
 }

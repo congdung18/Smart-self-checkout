@@ -1,12 +1,10 @@
 package http
 
 import (
-	"encoding/json"
-	"errors"
-	"io"
 	"net/http"
+	"strings"
 
-	"github.com/go-chi/chi/v5"
+	"smart-self-checkout/internal/domain"
 )
 
 const MaxJSONPayloadBytes = 1 << 20 // 1 MB
@@ -35,12 +33,8 @@ type UpdateItemRequest struct {
 // POST /carts
 func (h *CartHandler) CreateCart(w http.ResponseWriter, r *http.Request) {
 	var req CreateCartRequest
-	if r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, MaxJSONPayloadBytes)
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			RespondError(w, http.StatusBadRequest, "Invalid JSON payload")
-			return
-		}
+	if !decodeJSON(w, r, &req, true, "Invalid JSON payload") {
+		return
 	}
 
 	cart, err := h.cartService.CreateCart(r.Context(), req.StoreID)
@@ -54,10 +48,16 @@ func (h *CartHandler) CreateCart(w http.ResponseWriter, r *http.Request) {
 
 // POST /carts/{id}/items
 func (h *CartHandler) AddItem(w http.ResponseWriter, r *http.Request) {
-	cartID := chi.URLParam(r, "id")
-	r.Body = http.MaxBytesReader(w, r.Body, MaxJSONPayloadBytes)
+	cartID, ok := requireURLParam(w, r, "id", "cart_id is required")
+	if !ok {
+		return
+	}
 	var req AddItemRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Barcode == "" {
+	if !decodeJSON(w, r, &req, false, "Invalid request payload. 'barcode' is required.") {
+		return
+	}
+	req.Barcode = strings.TrimSpace(req.Barcode)
+	if req.Barcode == "" {
 		RespondError(w, http.StatusBadRequest, "Invalid request payload. 'barcode' is required.")
 		return
 	}
@@ -73,13 +73,17 @@ func (h *CartHandler) AddItem(w http.ResponseWriter, r *http.Request) {
 
 // PATCH /carts/{id}/items/{barcode}
 func (h *CartHandler) UpdateItem(w http.ResponseWriter, r *http.Request) {
-	cartID := chi.URLParam(r, "id")
-	barcode := chi.URLParam(r, "barcode")
+	cartID, ok := requireURLParam(w, r, "id", "cart_id and barcode are required")
+	if !ok {
+		return
+	}
+	barcode, ok := requireURLParam(w, r, "barcode", "cart_id and barcode are required")
+	if !ok {
+		return
+	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, MaxJSONPayloadBytes)
 	var req UpdateItemRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		RespondError(w, http.StatusBadRequest, "Invalid request payload")
+	if !decodeJSON(w, r, &req, false, "Invalid request payload") {
 		return
 	}
 
@@ -94,8 +98,14 @@ func (h *CartHandler) UpdateItem(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /carts/{id}/items/{barcode}
 func (h *CartHandler) RemoveItem(w http.ResponseWriter, r *http.Request) {
-	cartID := chi.URLParam(r, "id")
-	barcode := chi.URLParam(r, "barcode")
+	cartID, ok := requireURLParam(w, r, "id", "cart_id and barcode are required")
+	if !ok {
+		return
+	}
+	barcode, ok := requireURLParam(w, r, "barcode", "cart_id and barcode are required")
+	if !ok {
+		return
+	}
 
 	summary, err := h.cartService.RemoveItem(r.Context(), cartID, barcode)
 	if err != nil {
@@ -108,7 +118,10 @@ func (h *CartHandler) RemoveItem(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /carts/{id}
 func (h *CartHandler) AbandonCart(w http.ResponseWriter, r *http.Request) {
-	cartID := chi.URLParam(r, "id")
+	cartID, ok := requireURLParam(w, r, "id", "cart_id is required")
+	if !ok {
+		return
+	}
 
 	if err := h.cartService.AbandonCart(r.Context(), cartID); err != nil {
 		MapDomainError(w, err)
@@ -117,6 +130,6 @@ func (h *CartHandler) AbandonCart(w http.ResponseWriter, r *http.Request) {
 
 	RespondJSON(w, http.StatusOK, map[string]string{
 		"cart_id": cartID,
-		"status":  "ABANDONED",
+		"status":  string(domain.CartStatusAbandoned),
 	})
 }

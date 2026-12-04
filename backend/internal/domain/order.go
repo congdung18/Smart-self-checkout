@@ -30,7 +30,7 @@ type Order struct {
 	Status         OrderStatus `json:"status"`
 	CreatedAt      time.Time   `json:"created_at"`
 	PaidAt         *time.Time  `json:"paid_at,omitempty"`
-	ExpiresAt      time.Time   `json:"expires_at"` // created_at + 5 minutes
+	ExpiresAt      time.Time   `json:"expires_at"` // created_at + configured OrderTTL
 	Items          []OrderItem `json:"items,omitempty"`
 }
 
@@ -75,5 +75,6 @@ type OrderRepository interface {
 	GetWithItems(ctx context.Context, orderID string) (*Order, []OrderItem, error)
 	GetWithItemsForUpdate(ctx context.Context, orderID string) (*Order, []OrderItem, error)
 	UpdateStatus(ctx context.Context, orderID string, status OrderStatus, paidAt *time.Time) error
+	MarkExpiredIfPending(ctx context.Context, orderID string) (bool, error)
 	GetExpiredPendingOrders(ctx context.Context, now time.Time, limit int) ([]*Order, error)
 }

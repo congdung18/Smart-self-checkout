@@ -1,10 +1,10 @@
 package http
 
 import (
-	"encoding/json"
 	"net/http"
+	"strings"
 
-	"github.com/go-chi/chi/v5"
+	"smart-self-checkout/internal/domain"
 )
 
 type OrderHandler struct {
@@ -25,13 +25,21 @@ type PaySimulatedRequest struct {
 
 // POST /orders/checkout
 func (h *OrderHandler) Checkout(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, MaxJSONPayloadBytes)
 	var req CheckoutRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.CartID == "" {
+	if !decodeJSON(w, r, &req, false, "cart_id is required") {
+		return
+	}
+	req.CartID = strings.TrimSpace(req.CartID)
+	if req.CartID == "" {
 		RespondError(w, http.StatusBadRequest, "cart_id is required")
 		return
 	}
 
+	idempHeaders := r.Header.Values("Idempotency-Key")
+	if len(idempHeaders) > 1 {
+		RespondError(w, http.StatusBadRequest, "duplicate Idempotency-Key header")
+		return
+	}
 	idempotencyKey := r.Header.Get("Idempotency-Key")
 	result, err := h.orderService.Checkout(r.Context(), req.CartID, idempotencyKey)
 	if err != nil {
@@ -48,7 +56,10 @@ func (h *OrderHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 
 // GET /orders/{id}/status
 func (h *OrderHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
-	orderID := chi.URLParam(r, "id")
+	orderID, ok := requireURLParam(w, r, "id", "order_id is required")
+	if !ok {
+		return
+	}
 	statusResp, err := h.orderService.GetStatus(r.Context(), orderID)
 	if err != nil {
 		MapDomainError(w, err)
@@ -60,7 +71,10 @@ func (h *OrderHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 
 // POST /orders/{id}/cancel
 func (h *OrderHandler) CancelOrder(w http.ResponseWriter, r *http.Request) {
-	orderID := chi.URLParam(r, "id")
+	orderID, ok := requireURLParam(w, r, "id", "order_id is required")
+	if !ok {
+		return
+	}
 	if err := h.orderService.CancelOrder(r.Context(), orderID); err != nil {
 		MapDomainError(w, err)
 		return
@@ -68,17 +82,25 @@ func (h *OrderHandler) CancelOrder(w http.ResponseWriter, r *http.Request) {
 
 	RespondJSON(w, http.StatusOK, map[string]string{
 		"order_id": orderID,
-		"status":   "CANCELLED",
+		"status":   string(domain.StatusCancelled),
 	})
 }
 
 // POST /orders/{id}/pay (Classroom demo bypass)
 func (h *OrderHandler) Pay(w http.ResponseWriter, r *http.Request) {
-	orderID := chi.URLParam(r, "id")
+	orderID, ok := requireURLParam(w, r, "id", "order_id is required")
+	if !ok {
+		return
+	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, MaxJSONPayloadBytes)
 	var req PaySimulatedRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if !decodeJSON(w, r, &req, true, "Invalid request payload") {
+		return
+	}
+	if provider := strings.TrimSpace(req.Provider); provider != "" && !strings.EqualFold(provider, domain.ProviderSimulated) {
+		RespondError(w, http.StatusBadRequest, "unsupported simulated payment provider")
+		return
+	}
 
 	statusResp, err := h.orderService.SimulatePayment(r.Context(), orderID)
 	if err != nil {

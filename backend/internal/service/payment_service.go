@@ -5,8 +5,12 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"smart-self-checkout/internal/domain"
 	"smart-self-checkout/pkg/exitqr"
@@ -14,6 +18,7 @@ import (
 
 const (
 	DefaultPaymentProvider = domain.ProviderVietQR
+	defaultTxPrefix        = "TX-"
 )
 
 type WebhookPayload struct {
@@ -23,10 +28,11 @@ type WebhookPayload struct {
 }
 
 type FulfillPaymentParams struct {
-	OrderID       string
-	Amount        int // nếu > 0 sẽ kiểm tra khớp với order.TotalAmount
-	TransactionID string
-	Provider      string
+	OrderID         string
+	Amount          int
+	SkipAmountCheck bool
+	TransactionID   string
+	Provider        string
 }
 
 type PaymentServiceOption func(*PaymentService)
@@ -98,27 +104,39 @@ func (s *PaymentService) VerifySignature(rawBody []byte, signature string) bool 
 // 6. Sinh chuỗi mã bảo mật Exit QR.
 // Cả Webhook (bên thứ 3) và Mock Pay (demo) đều gọi qua hàm này.
 func (s *PaymentService) FulfillPayment(ctx context.Context, params FulfillPaymentParams) (string, error) {
+	params.TransactionID = strings.TrimSpace(params.TransactionID)
+	if utf8.RuneCountInString(params.TransactionID) > domain.DefaultMaxTransactionIDLen {
+		return "", domain.ErrInvalidTransactionID
+	}
+
 	var exitToken string
+	var isExpired bool
 
 	err := s.txManager.ExecTx(ctx, func(txCtx context.Context) error {
 		// 1. Idempotency Check nếu có transaction_id và paymentRepo
 		if params.TransactionID != "" && s.paymentRepo != nil {
-			exists, err := s.paymentRepo.ExistsByTransactionID(txCtx, params.TransactionID)
-			if err != nil {
-				return err
-			}
-			if exists {
-				// Callback lặp lại -> Trả về thành công không trừ stock lần 2
+			existingTx, err := s.paymentRepo.GetByTransactionID(txCtx, params.TransactionID)
+			if err == nil {
+				// Chặn replay transaction_id từ một đơn hàng khác
+				if existingTx.OrderID != params.OrderID {
+					return domain.ErrDuplicateCallback
+				}
+				// Callback lặp lại cho đúng đơn hàng -> chỉ cấp lại Exit QR khi đơn đã PAID
 				order, err := s.orderRepo.GetByID(txCtx, params.OrderID)
 				if err != nil {
 					return err
 				}
-				paidAt := time.Now()
-				if order.PaidAt != nil {
-					paidAt = *order.PaidAt
+				if !params.SkipAmountCheck && order.TotalAmount != params.Amount {
+					return domain.ErrInvalidAmount
 				}
-				exitToken = exitqr.GenerateExitToken(order.ID, paidAt, s.exitQRSecret)
+				if order.Status != domain.StatusPaid || order.PaidAt == nil {
+					return fmt.Errorf("%w: transaction %s already recorded but order is in %s status", domain.ErrInvalidOrderState, params.TransactionID, order.Status)
+				}
+				exitToken = exitqr.GenerateExitToken(order.ID, *order.PaidAt, s.exitQRSecret)
 				return nil
+			}
+			if !errors.Is(err, domain.ErrNotFound) {
+				return err
 			}
 		}
 
@@ -129,6 +147,9 @@ func (s *PaymentService) FulfillPayment(ctx context.Context, params FulfillPayme
 		}
 
 		if order.Status == domain.StatusPaid {
+			if !params.SkipAmountCheck && order.TotalAmount != params.Amount {
+				return domain.ErrInvalidAmount
+			}
 			paidAt := time.Now()
 			if order.PaidAt != nil {
 				paidAt = *order.PaidAt
@@ -137,16 +158,21 @@ func (s *PaymentService) FulfillPayment(ctx context.Context, params FulfillPayme
 			return nil
 		}
 
-		if order.Status == domain.StatusExpired || time.Now().After(order.ExpiresAt) {
+		if order.Status == domain.StatusExpired {
 			return domain.ErrOrderExpired
+		}
+
+		if order.Status == domain.StatusPending && time.Now().After(order.ExpiresAt) {
+			isExpired = true
+			_, err := s.orderRepo.MarkExpiredIfPending(txCtx, order.ID)
+			return err
 		}
 
 		if order.Status != domain.StatusPending {
 			return fmt.Errorf("%w: cannot process payment for order in %s status", domain.ErrInvalidOrderState, order.Status)
 		}
 
-		// Nếu có truyền Amount > 0, bắt buộc phải khớp với tổng tiền đơn hàng
-		if params.Amount > 0 && order.TotalAmount != params.Amount {
+		if !params.SkipAmountCheck && order.TotalAmount != params.Amount {
 			return domain.ErrInvalidAmount
 		}
 
@@ -157,7 +183,7 @@ func (s *PaymentService) FulfillPayment(ctx context.Context, params FulfillPayme
 		}
 		txID := params.TransactionID
 		if txID == "" {
-			txID = fmt.Sprintf("TX-%s-%d", order.ID, now.Unix())
+			txID = fmt.Sprintf("%s%s-%d", defaultTxPrefix, order.ID, now.Unix())
 		}
 
 		// 3. Ghi nhận payment_transaction để lưu vết đối soát
@@ -176,8 +202,12 @@ func (s *PaymentService) FulfillPayment(ctx context.Context, params FulfillPayme
 			}
 		}
 
-		// 4. Trừ tồn kho nguyên tử
-		for _, it := range items {
+		// 4. Trừ tồn kho nguyên tử theo thứ tự barcode tăng dần để tránh deadlock
+		sortedItems := append([]domain.OrderItem(nil), items...)
+		sort.Slice(sortedItems, func(i, j int) bool {
+			return sortedItems[i].Barcode < sortedItems[j].Barcode
+		})
+		for _, it := range sortedItems {
 			if err := s.productRepo.DecrementStock(txCtx, it.Barcode, it.Quantity); err != nil {
 				return fmt.Errorf("decrement stock error for %s: %w", it.Barcode, err)
 			}
@@ -195,6 +225,9 @@ func (s *PaymentService) FulfillPayment(ctx context.Context, params FulfillPayme
 
 	if err != nil {
 		return "", err
+	}
+	if isExpired {
+		return "", domain.ErrOrderExpired
 	}
 
 	return exitToken, nil

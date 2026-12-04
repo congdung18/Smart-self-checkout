@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log"
+	"sync"
 	"time"
 
 	"smart-self-checkout/internal/domain"
@@ -23,6 +24,7 @@ type TTLWorker struct {
 	orderRepo domain.OrderRepository
 	interval  time.Duration
 	batchSize int
+	wg        sync.WaitGroup
 }
 
 func NewTTLWorker(orderRepo domain.OrderRepository, interval time.Duration, opts ...TTLWorkerOption) *TTLWorker {
@@ -42,7 +44,9 @@ func NewTTLWorker(orderRepo domain.OrderRepository, interval time.Duration, opts
 
 func (w *TTLWorker) Start(ctx context.Context) {
 	ticker := time.NewTicker(w.interval)
+	w.wg.Add(1)
 	go func() {
+		defer w.wg.Done()
 		defer ticker.Stop()
 		for {
 			select {
@@ -56,6 +60,11 @@ func (w *TTLWorker) Start(ctx context.Context) {
 	}()
 }
 
+// Wait đợi goroutine TTLWorker kết thúc sạch trước khi đóng pool DB
+func (w *TTLWorker) Wait() {
+	w.wg.Wait()
+}
+
 func (w *TTLWorker) sweep(ctx context.Context) {
 	expiredOrders, err := w.orderRepo.GetExpiredPendingOrders(ctx, time.Now(), w.batchSize)
 	if err != nil {
@@ -64,9 +73,10 @@ func (w *TTLWorker) sweep(ctx context.Context) {
 	}
 
 	for _, o := range expiredOrders {
-		if err := w.orderRepo.UpdateStatus(ctx, o.ID, domain.StatusExpired, nil); err != nil {
+		updated, err := w.orderRepo.MarkExpiredIfPending(ctx, o.ID)
+		if err != nil {
 			log.Printf("[TTL Worker] failed to mark order %s as expired: %v", o.ID, err)
-		} else {
+		} else if updated {
 			log.Printf("[TTL Worker] marked order %s as EXPIRED", o.ID)
 		}
 	}
