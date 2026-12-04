@@ -90,3 +90,101 @@ jobs:
         run: |
           npm ci
           npm test -- --passWithNoTests
+
+  qa-verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: smart_checkout
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: tests/go.sum
+
+      - name: Run Contract QA suite (pre-backend)
+        if: hashFiles('backend/go.mod') == ''
+        working-directory: tests
+        run: |
+          echo "::warning::backend/go.mod not merged yet; running Contract + CLI tests (DB-Invariant tests skipped)."
+          go vet ./...
+          go build -o /tmp/sim-webhook ./cmd/sim-webhook
+          go test -v -race -count=1 ./...
+
+      - name: Apply schema, seed, and migration SQL for live QA
+        if: hashFiles('backend/go.mod') != ''
+        env:
+          PGPASSWORD: ci_password
+        run: |
+          for f in infra/migrations/*.sql; do
+            echo "Applying $f..."
+            psql -h localhost -U postgres -d smart_checkout -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: Build backend, run live QA suite, and build demo CLI
+        if: hashFiles('backend/go.mod') != ''
+        env:
+          ENV: development
+          SKIP_DOTENV: "1"
+          PORT: "8080"
+          STORE_ID: STORE-HCMUS-01
+          ORDER_TTL_MINUTES: "5"
+          VIETQR_BASE_URL: https://img.vietqr.io/image
+          VIETQR_BANK_ID: "970436"
+          VIETQR_ACCOUNT_NO: "0000000000"
+          VIETQR_ACCOUNT_NAME: SMART SELF CHECKOUT
+          DATABASE_URL: postgres://postgres:ci_password@localhost:5432/smart_checkout?sslmode=disable
+          TEST_API_URL: http://localhost:8080/api/v1
+          QA_REQUIRE_LIVE: "1"
+        run: |
+          echo "WEBHOOK_HMAC_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "EXIT_QR_SIGNING_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          export WEBHOOK_HMAC_SECRET=$(tail -n 2 "$GITHUB_ENV" | head -n 1 | cut -d= -f2-)
+          export EXIT_QR_SIGNING_SECRET=$(tail -n 1 "$GITHUB_ENV" | cut -d= -f2-)
+
+          cd backend
+          MAIN_PKG=$(find . -name main.go -printf '%h\n' | head -n 1)
+          if [ -z "$MAIN_PKG" ]; then
+            echo "No main.go found under backend/"
+            exit 1
+          fi
+          go build -o /tmp/ssc-backend "$MAIN_PKG"
+          /tmp/ssc-backend >/tmp/backend.log 2>&1 &
+          BACKEND_PID=$!
+          trap "kill $BACKEND_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf -X POST -H "Content-Type: application/json" -d '{"store_id":"STORE-HCMUS-01"}' http://localhost:8080/api/v1/carts >/dev/null; then
+              echo "Backend is ready"
+              break
+            fi
+            if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+              echo "Backend exited unexpectedly:"
+              cat /tmp/backend.log
+              exit 1
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "Backend timed out waiting for readiness:"
+              cat /tmp/backend.log
+              exit 1
+            fi
+            sleep 0.5
+          done
+
+          cd ../tests
+          go vet ./...
+          go build -o /tmp/sim-webhook ./cmd/sim-webhook
+          go test -v -race -count=1 ./...
