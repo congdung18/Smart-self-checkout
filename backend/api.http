@@ -6,6 +6,7 @@
 @baseUrl = http://localhost:8080/api/v1
 @cartId = CRT-demo-01
 @orderId = ORD-demo-01
+@webhookSignature = <HMAC_SHA256_HEX>
 
 ### -------------------------------------------------------------------
 ### 0. Healthcheck
@@ -111,7 +112,7 @@ Content-Type: application/json
 ### -------------------------------------------------------------------
 POST {{baseUrl}}/webhooks/payment
 Content-Type: application/json
-X-Signature: c8f31b2628461ab7ef7017c6a9e144a991f868ad912e5a40bb5fa2328109bf15
+X-Signature: {{webhookSignature}}
 
 {
   "order_id": "{{orderId}}",

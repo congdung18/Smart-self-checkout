@@ -1,6 +1,8 @@
 package config_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -204,35 +206,131 @@ func TestConfig_Precedence(t *testing.T) {
 	}
 }
 
-func TestConfig_Validation(t *testing.T) {
+func setTestEnvs(t *testing.T, envs map[string]string) {
+	t.Helper()
 	t.Setenv("SKIP_DOTENV", "1")
-	t.Setenv("ENV", "production")
-	t.Setenv("HMAC_SECRET", "")
-	t.Setenv("WEBHOOK_HMAC_SECRET", "")
-	t.Setenv("EXIT_QR_SIGNING_SECRET", "")
-	t.Setenv("VIETQR_BANK_ID", "")
-	t.Setenv("VIETQR_ACCOUNT_NO", "")
-	t.Setenv("VIETQR_ACCOUNT_NAME", "")
+	for k, v := range envs {
+		t.Setenv(k, v)
+	}
+}
+
+func TestConfig_Validation(t *testing.T) {
+	cases := []struct {
+		name    string
+		envs    map[string]string
+		wantErr bool
+	}{
+		{
+			name: "missing secrets and vietqr in production",
+			envs: map[string]string{
+				"ENV": "production", "HMAC_SECRET": "", "WEBHOOK_HMAC_SECRET": "", "EXIT_QR_SIGNING_SECRET": "",
+				"VIETQR_BANK_ID": "", "VIETQR_ACCOUNT_NO": "", "VIETQR_ACCOUNT_NAME": "",
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing vietqr with secrets in production",
+			envs: map[string]string{
+				"ENV": "production", "WEBHOOK_HMAC_SECRET": "super-secure-production-hmac-secret-64-bytes",
+				"EXIT_QR_SIGNING_SECRET": "super-secure-production-exit-secret-64-bytes",
+				"VIETQR_BANK_ID":         "", "VIETQR_ACCOUNT_NO": "", "VIETQR_ACCOUNT_NAME": "",
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid production config",
+			envs: map[string]string{
+				"ENV": "production", "WEBHOOK_HMAC_SECRET": "super-secure-production-hmac-secret-64-bytes",
+				"EXIT_QR_SIGNING_SECRET": "super-secure-production-exit-secret-64-bytes",
+				"VIETQR_BANK_ID":         "970436", "VIETQR_ACCOUNT_NO": "1234567890", "VIETQR_ACCOUNT_NAME": "TEST MERCHANT",
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setTestEnvs(t, tc.envs)
+			err := config.Load().Validate()
+			if (err != nil) != tc.wantErr {
+				t.Errorf("Validate() err=%v, wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestConfig_EdgeCases(t *testing.T) {
+	setTestEnvs(t, map[string]string{
+		"ORDER_TTL_MINUTES":  "0",
+		"ORDER_TTL":          "-5m",
+		"TTL_SWEEP_INTERVAL": "not-a-duration",
+		"DB_MAX_CONNS":       "bad-int",
+	})
 
 	cfg := config.Load()
-	if err := cfg.Validate(); err == nil {
-		t.Errorf("expected validation error when running production without secrets and VietQR config")
+	if cfg.OrderTTL != domain.DefaultOrderTTL || cfg.TTLSweepInterval != domain.DefaultTTLSweepInterval || cfg.DBMaxConns != 25 {
+		t.Errorf("unexpected fallbacks: OrderTTL=%v Sweep=%v MaxConns=%d", cfg.OrderTTL, cfg.TTLSweepInterval, cfg.DBMaxConns)
 	}
 
-	// Missing VietQR config even with secret
-	t.Setenv("WEBHOOK_HMAC_SECRET", "super-secure-production-hmac-secret-64-bytes")
-	t.Setenv("EXIT_QR_SIGNING_SECRET", "super-secure-production-exit-secret-64-bytes")
-	cfgMissingVietQR := config.Load()
-	if err := cfgMissingVietQR.Validate(); err == nil {
-		t.Errorf("expected validation error when VietQR details are missing in production")
+	for _, tc := range []struct {
+		name   string
+		mutate func(*config.Config)
+	}{
+		{"out-of-range port", func(c *config.Config) { c.Port = "99999" }},
+		{"DBMaxConns < DBMinConns", func(c *config.Config) { c.DBMinConns = 10; c.DBMaxConns = 5 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			copyCfg := *cfg
+			tc.mutate(&copyCfg)
+			if err := copyCfg.Validate(); err == nil {
+				t.Errorf("expected Validate() error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestConfig_DotEnvParsing(t *testing.T) {
+	tmpDir := t.TempDir()
+	envContent := "" +
+		"# Full line comment\n" +
+		"PORT=9191 # inline comment\n" +
+		"WEBHOOK_HMAC_SECRET=\"sec=ret#with=equals#hash\" # trailing comment\n" +
+		"EXIT_QR_SIGNING_SECRET='single#quoted=val'\n" +
+		"DEFAULT_STORE_ID=\"'KEEP-INNER'\"\n" +
+		"VIETQR_ACCOUNT_NAME=SMART#NO_SPACE\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, ".env"), []byte(envContent), 0o600); err != nil {
+		t.Fatalf("failed writing temp .env: %v", err)
 	}
 
-	// Valid production config
-	t.Setenv("VIETQR_BANK_ID", "970436")
-	t.Setenv("VIETQR_ACCOUNT_NO", "1234567890")
-	t.Setenv("VIETQR_ACCOUNT_NAME", "TEST MERCHANT")
-	cfgProd := config.Load()
-	if err := cfgProd.Validate(); err != nil {
-		t.Errorf("expected validation pass with proper production config, got: %v", err)
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd failed: %v", err)
+	}
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("chdir failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	t.Setenv("SKIP_DOTENV", "")
+	for _, k := range []string{"PORT", "WEBHOOK_HMAC_SECRET", "HMAC_SECRET", "EXIT_QR_SIGNING_SECRET", "STORE_ID", "DEFAULT_STORE_ID", "VIETQR_ACCOUNT_NAME"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	cfg := config.Load()
+	if cfg.Port != "9191" {
+		t.Errorf("expected PORT 9191 (inline comment stripped), got %q", cfg.Port)
+	}
+	if cfg.WebhookHMACSecret != "sec=ret#with=equals#hash" {
+		t.Errorf("expected quoted secret preserved, got %q", cfg.WebhookHMACSecret)
+	}
+	if cfg.ExitQRSigningSecret != "single#quoted=val" {
+		t.Errorf("expected single-quoted secret preserved, got %q", cfg.ExitQRSigningSecret)
+	}
+	if cfg.DefaultStoreID != "'KEEP-INNER'" {
+		t.Errorf("expected only outer quote pair stripped, got %q", cfg.DefaultStoreID)
+	}
+	if cfg.VietQRAccountName != "SMART#NO_SPACE" {
+		t.Errorf("expected # without leading space preserved, got %q", cfg.VietQRAccountName)
 	}
 }

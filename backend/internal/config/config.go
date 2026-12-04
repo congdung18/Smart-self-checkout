@@ -15,6 +15,32 @@ import (
 	"smart-self-checkout/internal/domain"
 )
 
+const (
+	envDevelopment = "development"
+	envProduction  = "production"
+
+	defaultPort        = "8080"
+	defaultCORSOrigins = "*"
+	minTCPPort         = 1
+	maxTCPPort         = 65535
+
+	defaultDBUser        = "postgres"
+	defaultDBHost        = "localhost"
+	defaultDBPort        = "5432"
+	defaultDBName        = "smart_checkout"
+	defaultDBSSLMode     = "disable"
+	defaultDBMaxConns    = 25
+	defaultDBMinConns    = 5
+	defaultDBMaxConnLife = 1 * time.Hour
+	defaultDBMaxConnIdle = 15 * time.Minute
+
+	defaultHTTPTimeout     = 10 * time.Second
+	defaultHTTPIdleTimeout = 60 * time.Second
+	defaultShutdownTimeout = 5 * time.Second
+
+	ephemeralSecretBytes = 32
+)
+
 type Config struct {
 	// Environment
 	Env string
@@ -63,22 +89,52 @@ func loadDotEnv() {
 		}
 		lines := strings.Split(string(data), "\n")
 		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
+			key, val, ok := parseDotEnvLine(line)
+			if !ok {
 				continue
 			}
-			parts := strings.SplitN(line, "=", 2)
-			if len(parts) == 2 {
-				key := strings.TrimSpace(parts[0])
-				val := strings.TrimSpace(parts[1])
-				val = strings.Trim(val, `"'`)
-				if _, exists := os.LookupEnv(key); !exists {
-					_ = os.Setenv(key, val)
-				}
+			if _, exists := os.LookupEnv(key); !exists {
+				_ = os.Setenv(key, val)
 			}
 		}
 		break
 	}
+}
+
+func parseDotEnvLine(line string) (string, string, bool) {
+	line = strings.TrimSpace(line)
+	if line == "" || strings.HasPrefix(line, "#") {
+		return "", "", false
+	}
+	parts := strings.SplitN(line, "=", 2)
+	if len(parts) != 2 {
+		return "", "", false
+	}
+	key := strings.TrimSpace(parts[0])
+	if key == "" {
+		return "", "", false
+	}
+	rawVal := strings.TrimSpace(parts[1])
+	if rawVal == "" {
+		return key, "", true
+	}
+
+	// Nếu bọc bởi "..." hoặc '...' thì chỉ bỏ đúng 1 cặp quote ngoài cùng và bỏ comment phía sau (nếu có)
+	if rawVal[0] == '"' || rawVal[0] == '\'' {
+		quote := rawVal[0]
+		if end := strings.IndexByte(rawVal[1:], quote); end >= 0 {
+			return key, rawVal[1 : 1+end], true
+		}
+	}
+
+	// Giá trị không bọc quote: chỉ coi '#' sau khoảng trắng là inline comment
+	for _, marker := range []string{" #", "\t#"} {
+		if idx := strings.Index(rawVal, marker); idx >= 0 {
+			rawVal = rawVal[:idx]
+			break
+		}
+	}
+	return key, strings.TrimSpace(rawVal), true
 }
 
 // buildDatabaseURL xác định chuỗi kết nối PostgreSQL:
@@ -89,12 +145,12 @@ func buildDatabaseURL() string {
 		return strings.TrimSpace(raw)
 	}
 
-	user := getEnvFirstWithDefault("postgres", "DB_USER", "POSTGRES_USER")
+	user := getEnvFirstWithDefault(defaultDBUser, "DB_USER", "POSTGRES_USER")
 	password := getEnvFirst("DB_PASSWORD", "POSTGRES_PASSWORD")
-	host := getEnvFirstWithDefault("localhost", "DB_HOST", "POSTGRES_HOST")
-	port := getEnvFirstWithDefault("5432", "DB_PORT", "POSTGRES_PORT")
-	name := getEnvFirstWithDefault("smart_checkout", "DB_NAME", "POSTGRES_DB")
-	sslmode := getEnvFirstWithDefault("disable", "DB_SSLMODE", "POSTGRES_SSLMODE")
+	host := getEnvFirstWithDefault(defaultDBHost, "DB_HOST", "POSTGRES_HOST")
+	port := getEnvFirstWithDefault(defaultDBPort, "DB_PORT", "POSTGRES_PORT")
+	name := getEnvFirstWithDefault(defaultDBName, "DB_NAME", "POSTGRES_DB")
+	sslmode := getEnvFirstWithDefault(defaultDBSSLMode, "DB_SSLMODE", "POSTGRES_SSLMODE")
 
 	u := &url.URL{
 		Scheme: "postgres",
@@ -128,7 +184,7 @@ func getOrderTTL() time.Duration {
 }
 
 func generateEphemeralSecret() string {
-	b := make([]byte, 32)
+	b := make([]byte, ephemeralSecretBytes)
 	if _, err := rand.Read(b); err != nil {
 		return ""
 	}
@@ -138,22 +194,22 @@ func generateEphemeralSecret() string {
 func Load() *Config {
 	loadDotEnv()
 
-	env := getEnvFirstWithDefault("development", "ENV")
-	strict := env == "production" || os.Getenv("STRICT_CONFIG") == "true"
-	port := getEnvFirstWithDefault("8080", "PORT")
-	corsOrigins := getEnvFirstWithDefault("*", "CORS_ORIGINS", "CORS_ALLOWED_ORIGINS")
+	env := getEnvFirstWithDefault(envDevelopment, "ENV")
+	strict := isStrictEnv(env)
+	port := getEnvFirstWithDefault(defaultPort, "PORT")
+	corsOrigins := getEnvFirstWithDefault(defaultCORSOrigins, "CORS_ORIGINS", "CORS_ALLOWED_ORIGINS")
 	storeID := getEnvFirstWithDefault(domain.DefaultStoreID, "STORE_ID", "DEFAULT_STORE_ID")
 
 	dbURL := buildDatabaseURL()
 
 	webhookSecret := getEnvFirst("WEBHOOK_HMAC_SECRET", "HMAC_SECRET")
-	if webhookSecret == "" && !strict && env == "development" {
+	if webhookSecret == "" && !strict && env == envDevelopment {
 		log.Println("WARNING: Neither WEBHOOK_HMAC_SECRET nor HMAC_SECRET set; generating ephemeral dev secret for this session")
 		webhookSecret = generateEphemeralSecret()
 	}
 
 	exitQRSecret := getEnvFirst("EXIT_QR_SIGNING_SECRET", "WEBHOOK_HMAC_SECRET", "HMAC_SECRET")
-	if exitQRSecret == "" && !strict && env == "development" {
+	if exitQRSecret == "" && !strict && env == envDevelopment {
 		exitQRSecret = webhookSecret
 	}
 
@@ -161,16 +217,16 @@ func Load() *Config {
 		Env:                env,
 		Port:               port,
 		CORSAllowedOrigins: corsOrigins,
-		ReadTimeout:        getEnvDuration("HTTP_READ_TIMEOUT", 10*time.Second),
-		WriteTimeout:       getEnvDuration("HTTP_WRITE_TIMEOUT", 10*time.Second),
-		IdleTimeout:        getEnvDuration("HTTP_IDLE_TIMEOUT", 60*time.Second),
-		ShutdownTimeout:    getEnvDuration("SHUTDOWN_TIMEOUT", 5*time.Second),
+		ReadTimeout:        getEnvDuration("HTTP_READ_TIMEOUT", defaultHTTPTimeout),
+		WriteTimeout:       getEnvDuration("HTTP_WRITE_TIMEOUT", defaultHTTPTimeout),
+		IdleTimeout:        getEnvDuration("HTTP_IDLE_TIMEOUT", defaultHTTPIdleTimeout),
+		ShutdownTimeout:    getEnvDuration("SHUTDOWN_TIMEOUT", defaultShutdownTimeout),
 
 		DatabaseURL:       dbURL,
-		DBMaxConns:        getEnvInt("DB_MAX_CONNS", 25),
-		DBMinConns:        getEnvInt("DB_MIN_CONNS", 5),
-		DBMaxConnLifetime: getEnvDuration("DB_MAX_CONN_LIFETIME", 1*time.Hour),
-		DBMaxConnIdleTime: getEnvDuration("DB_MAX_CONN_IDLE_TIME", 15*time.Minute),
+		DBMaxConns:        getEnvInt("DB_MAX_CONNS", defaultDBMaxConns),
+		DBMinConns:        getEnvInt("DB_MIN_CONNS", defaultDBMinConns),
+		DBMaxConnLifetime: getEnvDuration("DB_MAX_CONN_LIFETIME", defaultDBMaxConnLife),
+		DBMaxConnIdleTime: getEnvDuration("DB_MAX_CONN_IDLE_TIME", defaultDBMaxConnIdle),
 
 		OrderTTL:          getOrderTTL(),
 		TTLSweepInterval:  getEnvDuration("TTL_SWEEP_INTERVAL", domain.DefaultTTLSweepInterval),
@@ -187,22 +243,46 @@ func Load() *Config {
 	}
 }
 
+func isStrictEnv(env string) bool {
+	return env == envProduction || os.Getenv("STRICT_CONFIG") == "true"
+}
+
+// IsStrict reports whether strict configuration validation is active.
+func (c *Config) IsStrict() bool {
+	return isStrictEnv(c.Env)
+}
+
 // Validate kiểm tra tính hợp lệ của cấu hình
 // Ở môi trường production hoặc khi STRICT_CONFIG=true, buộc phải có các secret/URL bắt buộc
 func (c *Config) Validate() error {
-	strict := c.Env == "production" || os.Getenv("STRICT_CONFIG") == "true"
-	if strict {
-		if c.WebhookHMACSecret == "" {
-			return errors.New("WEBHOOK_HMAC_SECRET (or HMAC_SECRET) must be configured")
+	portNum, err := strconv.Atoi(c.Port)
+	if err != nil || portNum < minTCPPort || portNum > maxTCPPort {
+		return errors.New("PORT must be a valid TCP port (1-65535)")
+	}
+	if c.OrderTTL <= 0 {
+		return errors.New("ORDER_TTL must be positive")
+	}
+	if c.TTLSweepInterval <= 0 {
+		return errors.New("TTL_SWEEP_INTERVAL must be positive")
+	}
+	if c.DBMaxConns < c.DBMinConns {
+		return errors.New("DB_MAX_CONNS must be greater than or equal to DB_MIN_CONNS")
+	}
+
+	if c.IsStrict() {
+		required := []struct {
+			missing bool
+			errMsg  string
+		}{
+			{c.WebhookHMACSecret == "", "WEBHOOK_HMAC_SECRET (or HMAC_SECRET) must be configured"},
+			{c.ExitQRSigningSecret == "", "EXIT_QR_SIGNING_SECRET must be configured"},
+			{c.DatabaseURL == "", "DATABASE_URL is required"},
+			{c.VietQRBankID == "" || c.VietQRAccountNo == "" || c.VietQRAccountName == "", "VIETQR credentials (VIETQR_BANK_ID, VIETQR_ACCOUNT_NO, VIETQR_ACCOUNT_NAME) are required"},
 		}
-		if c.ExitQRSigningSecret == "" {
-			return errors.New("EXIT_QR_SIGNING_SECRET must be configured")
-		}
-		if c.DatabaseURL == "" {
-			return errors.New("DATABASE_URL is required")
-		}
-		if c.VietQRBankID == "" || c.VietQRAccountNo == "" || c.VietQRAccountName == "" {
-			return errors.New("VIETQR credentials (VIETQR_BANK_ID, VIETQR_ACCOUNT_NO, VIETQR_ACCOUNT_NAME) are required")
+		for _, r := range required {
+			if r.missing {
+				return errors.New(r.errMsg)
+			}
 		}
 	}
 	return nil
@@ -224,24 +304,24 @@ func getEnvFirstWithDefault(defaultVal string, keys ...string) string {
 	return defaultVal
 }
 
-func getEnv(key, defaultVal string) string {
-	if val := os.Getenv(key); val != "" {
-		return val
-	}
-	return defaultVal
-}
-
 func getEnvDuration(key string, defaultVal time.Duration) time.Duration {
 	valStr := os.Getenv(key)
 	if valStr == "" {
 		return defaultVal
 	}
-	d, err := time.ParseDuration(valStr)
-	if err == nil {
-		return d
+	if d, err := time.ParseDuration(valStr); err == nil {
+		if d > 0 {
+			return d
+		}
+		log.Printf("Non-positive duration for %s=%q, using default %v", key, valStr, defaultVal)
+		return defaultVal
 	}
 	if sec, err := strconv.Atoi(valStr); err == nil {
-		return time.Duration(sec) * time.Second
+		if sec > 0 {
+			return time.Duration(sec) * time.Second
+		}
+		log.Printf("Non-positive integer seconds for %s=%q, using default %v", key, valStr, defaultVal)
+		return defaultVal
 	}
 	log.Printf("Invalid duration for %s=%q, using default %v", key, valStr, defaultVal)
 	return defaultVal

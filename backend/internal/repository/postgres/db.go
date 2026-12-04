@@ -29,7 +29,7 @@ func NewTxManager(pool *pgxpool.Pool) *TxManager {
 func (tm *TxManager) ExecTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	tx, err := tm.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("không thể khởi tạo transaction: %w", err)
+		return fmt.Errorf("begin transaction error: %w", err)
 	}
 
 	defer func() {
@@ -46,7 +46,7 @@ func (tm *TxManager) ExecTx(ctx context.Context, fn func(ctx context.Context) er
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("không thể commit transaction: %w", err)
+		return fmt.Errorf("commit transaction error: %w", err)
 	}
 
 	return nil

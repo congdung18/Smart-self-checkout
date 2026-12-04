@@ -32,4 +32,11 @@ func TestGenerateExitToken(t *testing.T) {
 	if len(parts[3]) != 16 {
 		t.Errorf("expected 16-character signature prefix, got length %d", len(parts[3]))
 	}
+
+	// Non-UTC timezone representing the same instant must produce identical token
+	vnZone := time.FixedZone("ICT", 7*3600)
+	tokenLocal := exitqr.GenerateExitToken(orderID, paidAt.In(vnZone), secret)
+	if tokenLocal != token {
+		t.Errorf("expected identical token regardless of timezone, got %s vs %s", tokenLocal, token)
+	}
 }

@@ -54,4 +54,14 @@ func TestGenerator_CustomOptions(t *testing.T) {
 	if _, err := genInvalid.Generate("ORD-004", 10000); err == nil {
 		t.Errorf("expected error when bank_id or account_no is missing")
 	}
+
+	// Special characters & Vietnamese diacritics in accountName must be URL-escaped
+	genSpecial := vietqr.NewGenerator("970436", "1234567890", "CỬA HÀNG A&B+C")
+	infoSpecial, err := genSpecial.Generate("ORD-005", 0)
+	if err != nil {
+		t.Fatalf("Generate with special chars and 0 amount failed: %v", err)
+	}
+	if strings.Contains(infoSpecial.QRURL, "A&B+C") || !strings.Contains(infoSpecial.QRURL, "amount=0") {
+		t.Errorf("expected URL-escaped accountName and amount=0, got %s", infoSpecial.QRURL)
+	}
 }

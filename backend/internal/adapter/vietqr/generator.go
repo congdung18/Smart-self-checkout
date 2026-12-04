@@ -10,7 +10,8 @@ import (
 )
 
 const (
-	DefaultImageTemplate    = "https://img.vietqr.io/image/%s-%s-compact2.png?amount=%d&addInfo=%s&accountName=%s"
+	imagePathPattern        = "/%s-%s-compact2.png?amount=%d&addInfo=%s&accountName=%s"
+	DefaultImageTemplate    = "https://img.vietqr.io/image" + imagePathPattern
 	DefaultDeepLinkTemplate = "vietqr://pay?bank=%s&acc=%s&amount=%d&memo=%s"
 )
 
@@ -20,7 +21,7 @@ func WithBaseURL(baseURL string) GeneratorOption {
 	return func(g *Generator) {
 		trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 		if trimmed != "" {
-			g.imageTemplate = trimmed + "/%s-%s-compact2.png?amount=%d&addInfo=%s&accountName=%s"
+			g.imageTemplate = trimmed + imagePathPattern
 		}
 	}
 }

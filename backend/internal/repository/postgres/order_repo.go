@@ -94,17 +94,34 @@ func (r *OrderRepository) GetByIdempotencyKey(ctx context.Context, key string) (
 }
 
 func (r *OrderRepository) GetWithItems(ctx context.Context, orderID string) (*domain.Order, []domain.OrderItem, error) {
-	order, err := r.GetByID(ctx, orderID)
+	return r.getWithItems(ctx, orderID, false)
+}
+
+// GetWithItemsForUpdate khóa dòng order bằng FOR UPDATE để chống Race Condition khi có nhiều luồng thanh toán đồng thời
+func (r *OrderRepository) GetWithItemsForUpdate(ctx context.Context, orderID string) (*domain.Order, []domain.OrderItem, error) {
+	return r.getWithItems(ctx, orderID, true)
+}
+
+func (r *OrderRepository) getWithItems(ctx context.Context, orderID string, forUpdate bool) (*domain.Order, []domain.OrderItem, error) {
+	db := getDB(ctx, r.pool)
+	orderQuery := `
+		SELECT id, cart_id, COALESCE(idempotency_key, ''), total_amount, status, created_at, paid_at, expires_at
+		FROM orders
+		WHERE id = $1
+	`
+	if forUpdate {
+		orderQuery += ` FOR UPDATE`
+	}
+	order, err := scanOrderRow(db.QueryRow(ctx, orderQuery, orderID))
 	if err != nil {
 		return nil, nil, err
 	}
 
-	db := getDB(ctx, r.pool)
 	itemQuery := `
 		SELECT id, order_id, barcode, product_name, unit_price, quantity, subtotal
 		FROM order_items
 		WHERE order_id = $1
-		ORDER BY id ASC
+		ORDER BY barcode ASC, id ASC
 	`
 	rows, err := db.Query(ctx, itemQuery, orderID)
 	if err != nil {
@@ -127,55 +144,6 @@ func (r *OrderRepository) GetWithItems(ctx context.Context, orderID string) (*do
 	return order, items, nil
 }
 
-// GetWithItemsForUpdate khóa dòng order bằng FOR UPDATE để chống Race Condition khi có nhiều luồng thanh toán đồng thời
-func (r *OrderRepository) GetWithItemsForUpdate(ctx context.Context, orderID string) (*domain.Order, []domain.OrderItem, error) {
-	db := getDB(ctx, r.pool)
-	query := `
-		SELECT id, cart_id, total_amount, status, created_at, paid_at, expires_at
-		FROM orders
-		WHERE id = $1
-		FOR UPDATE
-	`
-	var o domain.Order
-	var statusStr string
-	err := db.QueryRow(ctx, query, orderID).Scan(
-		&o.ID, &o.CartID, &o.TotalAmount, &statusStr, &o.CreatedAt, &o.PaidAt, &o.ExpiresAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil, domain.ErrOrderNotFound
-		}
-		return nil, nil, err
-	}
-	o.Status = domain.OrderStatus(statusStr)
-
-	itemQuery := `
-		SELECT id, order_id, barcode, product_name, unit_price, quantity, subtotal
-		FROM order_items
-		WHERE order_id = $1
-		ORDER BY id ASC
-	`
-	rows, err := db.Query(ctx, itemQuery, orderID)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer rows.Close()
-
-	var items []domain.OrderItem
-	for rows.Next() {
-		var it domain.OrderItem
-		if err := rows.Scan(&it.ID, &it.OrderID, &it.Barcode, &it.ProductName, &it.UnitPrice, &it.Quantity, &it.Subtotal); err != nil {
-			return nil, nil, err
-		}
-		items = append(items, it)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
-	}
-
-	return &o, items, nil
-}
-
 func (r *OrderRepository) UpdateStatus(ctx context.Context, orderID string, status domain.OrderStatus, paidAt *time.Time) error {
 	db := getDB(ctx, r.pool)
 	query := `
@@ -193,16 +161,31 @@ func (r *OrderRepository) UpdateStatus(ctx context.Context, orderID string, stat
 	return nil
 }
 
+// MarkExpiredIfPending chuyển đơn sang EXPIRED chỉ khi đơn đang là PENDING, tránh ghi đè đơn PAID/CANCELLED khi chạy đồng thời
+func (r *OrderRepository) MarkExpiredIfPending(ctx context.Context, orderID string) (bool, error) {
+	db := getDB(ctx, r.pool)
+	query := `
+		UPDATE orders
+		SET status = $2
+		WHERE id = $1 AND status = $3
+	`
+	cmdTag, err := db.Exec(ctx, query, orderID, string(domain.StatusExpired), string(domain.StatusPending))
+	if err != nil {
+		return false, err
+	}
+	return cmdTag.RowsAffected() > 0, nil
+}
+
 func (r *OrderRepository) GetExpiredPendingOrders(ctx context.Context, now time.Time, limit int) ([]*domain.Order, error) {
 	db := getDB(ctx, r.pool)
 	query := `
-		SELECT id, cart_id, total_amount, status, created_at, paid_at, expires_at
+		SELECT id, cart_id, COALESCE(idempotency_key, ''), total_amount, status, created_at, paid_at, expires_at
 		FROM orders
-		WHERE status = 'PENDING' AND expires_at < $1
+		WHERE status = $1 AND expires_at < $2
 		ORDER BY expires_at ASC
-		LIMIT $2
+		LIMIT $3
 	`
-	rows, err := db.Query(ctx, query, now, limit)
+	rows, err := db.Query(ctx, query, string(domain.StatusPending), now, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -210,13 +193,11 @@ func (r *OrderRepository) GetExpiredPendingOrders(ctx context.Context, now time.
 
 	var orders []*domain.Order
 	for rows.Next() {
-		var o domain.Order
-		var statusStr string
-		if err := rows.Scan(&o.ID, &o.CartID, &o.TotalAmount, &statusStr, &o.CreatedAt, &o.PaidAt, &o.ExpiresAt); err != nil {
+		o, err := scanOrderRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		o.Status = domain.OrderStatus(statusStr)
-		orders = append(orders, &o)
+		orders = append(orders, o)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

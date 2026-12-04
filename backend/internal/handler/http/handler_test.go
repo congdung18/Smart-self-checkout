@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -91,6 +92,7 @@ func (m *mockCartRepo) GetCartSummary(ctx context.Context, cartID string) (*doma
 			UnitPrice: p,
 			Quantity:  qty,
 			Subtotal:  subtotal,
+			IsActive:  true,
 		})
 	}
 	return &domain.CartSummary{
@@ -152,6 +154,20 @@ func (m *mockCartRepo) MarkCartCheckedOut(ctx context.Context, cartID string) er
 		return domain.ErrCartCheckedOut
 	}
 	c.Status = domain.CartStatusCheckedOut
+	return nil
+}
+
+func (m *mockCartRepo) MarkCartAbandoned(ctx context.Context, cartID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.carts[cartID]
+	if !ok {
+		return domain.ErrCartNotFound
+	}
+	if c.Status != domain.CartStatusActive {
+		return domain.ErrCartCheckedOut
+	}
+	c.Status = domain.CartStatusAbandoned
 	return nil
 }
 
@@ -222,6 +238,17 @@ func (m *mockOrderRepo) UpdateStatus(ctx context.Context, orderID string, status
 	return domain.ErrOrderNotFound
 }
 
+func (m *mockOrderRepo) MarkExpiredIfPending(ctx context.Context, orderID string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	o, ok := m.orders[orderID]
+	if !ok || o.Status != domain.StatusPending {
+		return false, nil
+	}
+	o.Status = domain.StatusExpired
+	return true, nil
+}
+
 func (m *mockOrderRepo) GetExpiredPendingOrders(ctx context.Context, now time.Time, limit int) ([]*domain.Order, error) {
 	return nil, nil
 }
@@ -230,12 +257,18 @@ type mockPaymentRepo struct {
 	txs map[string]*domain.PaymentTransaction
 }
 
-func (m *mockPaymentRepo) ExistsByTransactionID(ctx context.Context, transactionID string) (bool, error) {
-	_, ok := m.txs[transactionID]
-	return ok, nil
+func (m *mockPaymentRepo) GetByTransactionID(ctx context.Context, transactionID string) (*domain.PaymentTransaction, error) {
+	if tx, ok := m.txs[transactionID]; ok {
+		copyTx := *tx
+		return &copyTx, nil
+	}
+	return nil, domain.ErrNotFound
 }
 
 func (m *mockPaymentRepo) CreateTransaction(ctx context.Context, tx *domain.PaymentTransaction) error {
+	if _, exists := m.txs[tx.ID]; exists {
+		return domain.ErrDuplicateCallback
+	}
 	m.txs[tx.ID] = tx
 	return nil
 }
@@ -297,112 +330,78 @@ func setupTestServer() (http.Handler, string) {
 	return handler.NewRouter(cartH, orderH, webhookH), secret
 }
 
-func TestHTTP_EndToEndFlow(t *testing.T) {
-	router, secret := setupTestServer()
-
-	// 1. POST /api/v1/carts
-	reqBody := bytes.NewBufferString(`{"store_id":"STORE-01"}`)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/carts", reqBody)
+func doHTTPReq(router http.Handler, method, target, body string, hdrs ...string) *httptest.ResponseRecorder {
+	var r *bytes.Buffer
+	if body != "" {
+		r = bytes.NewBufferString(body)
+	} else {
+		r = bytes.NewBuffer(nil)
+	}
+	req := httptest.NewRequest(method, target, r)
+	for i := 0; i+1 < len(hdrs); i += 2 {
+		req.Header.Add(hdrs[i], hdrs[i+1])
+	}
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
+	return rec
+}
 
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("expected 201 Created, got %d", rec.Code)
+func decodeJSONMap(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+		t.Fatalf("failed decoding response JSON (%s): %v", rec.Body.String(), err)
 	}
+	return out
+}
 
-	var cartResp map[string]any
-	_ = json.NewDecoder(rec.Body).Decode(&cartResp)
-	cartID := cartResp["cart_id"].(string)
+func signWebhook(secret, body string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(body))
+	return hex.EncodeToString(mac.Sum(nil))
+}
 
-	// 2. POST /api/v1/carts/{id}/items
-	addItemBody := bytes.NewBufferString(`{"barcode":"8934588012112","quantity":2}`)
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/carts/"+cartID+"/items", addItemBody)
-	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK, got %d", rec.Code)
-	}
-
-	// 3. POST /api/v1/orders/checkout
-	checkoutBody := bytes.NewBufferString(`{"cart_id":"` + cartID + `"}`)
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/orders/checkout", checkoutBody)
-	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
+func checkoutCartForTest(t *testing.T, router http.Handler, cartID string) string {
+	t.Helper()
+	rec := doHTTPReq(router, http.MethodPost, "/api/v1/orders/checkout", `{"cart_id":"`+cartID+`"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 Created on checkout, got %d (body: %s)", rec.Code, rec.Body.String())
 	}
+	return decodeJSONMap(t, rec)["order_id"].(string)
+}
 
-	var orderResp map[string]any
-	_ = json.NewDecoder(rec.Body).Decode(&orderResp)
-	orderID := orderResp["order_id"].(string)
+func TestHTTP_EndToEndFlow(t *testing.T) {
+	router, secret := setupTestServer()
 
-	// 4. GET /api/v1/orders/{id}/status (PENDING)
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/orders/"+orderID+"/status", nil)
-	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
+	// 1. POST /api/v1/carts -> add item -> checkout
+	cartID := createCartWithItemForTest(t, router)
+	orderID := checkoutCartForTest(t, router, cartID)
 
-	if rec.Code != http.StatusOK {
+	// 2. GET /api/v1/orders/{id}/status (PENDING)
+	if rec := doHTTPReq(router, http.MethodGet, "/api/v1/orders/"+orderID+"/status", ""); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK on status, got %d", rec.Code)
 	}
 
-	// 5. POST /api/v1/webhooks/payment with HMAC
+	// 3. POST /api/v1/webhooks/payment with HMAC
 	webhookPayload := `{"order_id":"` + orderID + `","amount":20000,"transaction_id":"TX-1001"}`
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(webhookPayload))
-	sig := hex.EncodeToString(mac.Sum(nil))
-
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/payment", bytes.NewBufferString(webhookPayload))
-	req.Header.Set("X-Signature", sig)
-	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
+	if rec := doHTTPReq(router, http.MethodPost, "/api/v1/webhooks/payment", webhookPayload, "X-Signature", signWebhook(secret, webhookPayload)); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK on webhook, got %d (body: %s)", rec.Code, rec.Body.String())
 	}
 
-	// 6. GET /api/v1/orders/{id}/status (PAID with exit receipt)
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/orders/"+orderID+"/status", nil)
-	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
-	var paidStatusResp map[string]any
-	_ = json.NewDecoder(rec.Body).Decode(&paidStatusResp)
-	if paidStatusResp["status"] != "PAID" {
-		t.Errorf("expected status PAID, got %v", paidStatusResp["status"])
-	}
-	if paidStatusResp["receipt"] == nil {
-		t.Errorf("expected receipt with exit_qr_payload")
+	// 4. GET /api/v1/orders/{id}/status (PAID with exit receipt)
+	rec := doHTTPReq(router, http.MethodGet, "/api/v1/orders/"+orderID+"/status", "")
+	paidStatusResp := decodeJSONMap(t, rec)
+	if paidStatusResp["status"] != "PAID" || paidStatusResp["receipt"] == nil {
+		t.Errorf("expected PAID status with exit_qr_payload receipt, got %+v", paidStatusResp)
 	}
 }
 
 func TestHTTP_PayloadTooLarge(t *testing.T) {
-	pRepo := &mockProductRepo{products: make(map[string]*domain.Product)}
-	cRepo := &mockCartRepo{carts: make(map[string]*domain.Cart), items: make(map[string]map[string]int)}
-	oRepo := &mockOrderRepo{orders: make(map[string]*domain.Order), items: make(map[string][]domain.OrderItem)}
-	payRepo := &mockPaymentRepo{txs: make(map[string]*domain.PaymentTransaction)}
-	txMgr := &mockTxManager{}
-	vietqrAdapter := &mockVietQRAdapter{}
-	secret := "test-secret"
-
-	cartSvc := service.NewCartService(cRepo, pRepo)
-	orderSvc := service.NewOrderService(oRepo, cRepo, pRepo, vietqrAdapter, txMgr, secret)
-	paySvc := service.NewPaymentService(oRepo, pRepo, payRepo, txMgr, secret)
-
-	cartHandler := handler.NewCartHandler(cartSvc)
-	orderHandler := handler.NewOrderHandler(orderSvc)
-	webhookHandler := handler.NewWebhookHandler(paySvc)
-	router := handler.NewRouter(cartHandler, orderHandler, webhookHandler)
+	router, _ := setupTestServer()
 
 	// Webhook with oversized payload > 64KB
-	oversized := bytes.Repeat([]byte("a"), 70*1024)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/payment", bytes.NewReader(oversized))
-	req.Header.Set("X-Signature", "some-sig")
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusRequestEntityTooLarge {
+	oversized := strings.Repeat("a", 70*1024)
+	if rec := doHTTPReq(router, http.MethodPost, "/api/v1/webhooks/payment", oversized, "X-Signature", "some-sig"); rec.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("expected 413 RequestEntityTooLarge on oversized webhook payload, got %d", rec.Code)
 	}
 }
@@ -410,44 +409,16 @@ func TestHTTP_PayloadTooLarge(t *testing.T) {
 func TestHTTP_InvalidOrderStateConflict(t *testing.T) {
 	router, secret := setupTestServer()
 
-	// Create cart, add item, checkout, then cancel
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/carts", bytes.NewBufferString(`{"store_id":"STORE-01"}`))
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	var cartResp map[string]any
-	_ = json.NewDecoder(rec.Body).Decode(&cartResp)
-	cartID := cartResp["cart_id"].(string)
+	cartID := createCartWithItemForTest(t, router)
+	orderID := checkoutCartForTest(t, router, cartID)
 
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/carts/"+cartID+"/items", bytes.NewBufferString(`{"barcode":"8934588012112","quantity":1}`))
-	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/orders/checkout", bytes.NewBufferString(`{"cart_id":"`+cartID+`"}`))
-	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	var orderResp map[string]any
-	_ = json.NewDecoder(rec.Body).Decode(&orderResp)
-	orderID := orderResp["order_id"].(string)
-
-	// Cancel order
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/orders/"+orderID+"/cancel", nil)
-	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
+	if rec := doHTTPReq(router, http.MethodPost, "/api/v1/orders/"+orderID+"/cancel", ""); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK on cancel, got %d", rec.Code)
 	}
 
 	// Webhook on CANCELLED order must return 409 Conflict (not 500)
 	webhookPayload := `{"order_id":"` + orderID + `","amount":10000,"transaction_id":"TX-CANCEL-99"}`
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(webhookPayload))
-	sig := hex.EncodeToString(mac.Sum(nil))
-
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/payment", bytes.NewBufferString(webhookPayload))
-	req.Header.Set("X-Signature", sig)
-	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
+	rec := doHTTPReq(router, http.MethodPost, "/api/v1/webhooks/payment", webhookPayload, "X-Signature", signWebhook(secret, webhookPayload))
 	if rec.Code != http.StatusConflict {
 		t.Errorf("expected 409 Conflict for webhook on cancelled order, got %d (body: %s)", rec.Code, rec.Body.String())
 	}
@@ -455,20 +426,13 @@ func TestHTTP_InvalidOrderStateConflict(t *testing.T) {
 
 func createCartWithItemForTest(t *testing.T, router http.Handler) string {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/carts", bytes.NewBufferString(`{"store_id":"STORE-01"}`))
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
+	rec := doHTTPReq(router, http.MethodPost, "/api/v1/carts", `{"store_id":"STORE-01"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 on create cart, got %d", rec.Code)
 	}
-	var cartResp map[string]any
-	_ = json.NewDecoder(rec.Body).Decode(&cartResp)
-	cartID := cartResp["cart_id"].(string)
+	cartID := decodeJSONMap(t, rec)["cart_id"].(string)
 
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/carts/"+cartID+"/items", bytes.NewBufferString(`{"barcode":"8934588012112","quantity":2}`))
-	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
+	if rec := doHTTPReq(router, http.MethodPost, "/api/v1/carts/"+cartID+"/items", `{"barcode":"8934588012112","quantity":2}`); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on add item, got %d", rec.Code)
 	}
 	return cartID
@@ -566,5 +530,205 @@ func TestHTTP_CheckoutConcurrentRace(t *testing.T) {
 	}
 	if badReqCount != workers-1 {
 		t.Errorf("expected %d responses with 400 Bad Request, got %d", workers-1, badReqCount)
+	}
+}
+
+func TestHTTP_ValidationAndCrossOrderReplay(t *testing.T) {
+	router, secret := setupTestServer()
+
+	// 1. store_id > 32 chars -> 400 Bad Request
+	if rec := doHTTPReq(router, http.MethodPost, "/api/v1/carts", `{"store_id":"`+strings.Repeat("S", 33)+`"}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 Bad Request for store_id > 32 chars, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Cart overflow -> 400 Bad Request and cart remains healthy
+	cart1 := createCartWithItemForTest(t, router)
+	if rec := doHTTPReq(router, http.MethodPost, "/api/v1/carts/"+cart1+"/items", `{"barcode":"8934588012112","quantity":300000}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 Bad Request for quantity overflow, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doHTTPReq(router, http.MethodPost, "/api/v1/carts/"+cart1+"/items", `{"barcode":"8934588012112","quantity":1}`); rec.Code != http.StatusOK {
+		t.Errorf("expected cart to remain usable (200 OK), got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. Checkout two orders (order1 paid, order2 unpaid)
+	order1 := checkoutCartForTest(t, router, cart1)
+	order2 := checkoutCartForTest(t, router, createCartWithItemForTest(t, router))
+
+	// 4. Webhook validation, payment, and cross-order replay checks
+	longTxBody := fmt.Sprintf(`{"order_id":"%s","amount":30000,"transaction_id":"%s"}`, order1, strings.Repeat("X", 65))
+	payBody1 := fmt.Sprintf(`{"order_id":"%s","amount":30000,"transaction_id":"TX-VALID-01"}`, order1)
+	replayBody2 := fmt.Sprintf(`{"order_id":"%s","amount":20000,"transaction_id":"TX-VALID-01"}`, order2)
+
+	webhookCases := []struct {
+		name     string
+		body     string
+		sig      string
+		wantCode int
+	}{
+		{"transaction_id > 64 chars", longTxBody, signWebhook(secret, longTxBody), http.StatusBadRequest},
+		{"valid payment order1", payBody1, signWebhook(secret, payBody1), http.StatusOK},
+		{"cross-order transaction_id replay", replayBody2, signWebhook(secret, replayBody2), http.StatusConflict},
+		{"missing X-Signature", replayBody2, "", http.StatusUnauthorized},
+		{"invalid X-Signature", replayBody2, "deadbeef", http.StatusUnauthorized},
+	}
+	for _, tc := range webhookCases {
+		var hdrs []string
+		if tc.sig != "" {
+			hdrs = []string{"X-Signature", tc.sig}
+		}
+		if rec := doHTTPReq(router, http.MethodPost, "/api/v1/webhooks/payment", tc.body, hdrs...); rec.Code != tc.wantCode {
+			t.Errorf("%s: expected %d, got %d (%s)", tc.name, tc.wantCode, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. Cancel PAID order -> 409; abandon cart then checkout -> 400
+	if rec := doHTTPReq(router, http.MethodPost, "/api/v1/orders/"+order1+"/cancel", ""); rec.Code != http.StatusConflict {
+		t.Errorf("expected 409 Conflict cancelling PAID order, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	cartAbandon := createCartWithItemForTest(t, router)
+	if rec := doHTTPReq(router, http.MethodDelete, "/api/v1/carts/"+cartAbandon, ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 abandoning cart, got %d", rec.Code)
+	}
+	if rec := doHTTPReq(router, http.MethodPost, "/api/v1/orders/checkout", `{"cart_id":"`+cartAbandon+`"}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 checking out abandoned cart, got %d", rec.Code)
+	}
+}
+
+func TestHTTP_RouterMiddlewareAndAllEndpoints(t *testing.T) {
+	router, secret := setupTestServer()
+
+	// 1. CORSMiddleware + RecovererMiddleware
+	corsRouter := handler.CORSMiddleware("https://app.example.com, https://pos.example.com")(
+		handler.RecovererMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/panic" {
+				panic("simulated handler panic")
+			}
+			handler.RespondJSON(w, http.StatusOK, map[string]string{"ok": "true"})
+		})),
+	)
+
+	rec := doHTTPReq(corsRouter, http.MethodOptions, "/api/v1/orders/checkout", "", "Origin", "https://pos.example.com")
+	if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "https://pos.example.com" {
+		t.Errorf("unexpected OPTIONS CORS response: code=%d origin=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if allowHdr := rec.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(allowHdr, "Idempotency-Key") || !strings.Contains(allowHdr, "X-Signature") {
+		t.Errorf("expected Access-Control-Allow-Headers to contain Idempotency-Key and X-Signature, got %q", allowHdr)
+	}
+	if rec := doHTTPReq(corsRouter, http.MethodGet, "/ok", "", "Origin", "https://evil.example.com"); rec.Header().Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Errorf("expected fallback origin https://app.example.com, got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if rec := doHTTPReq(corsRouter, http.MethodGet, "/panic", ""); rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500 on panic recovery, got %d", rec.Code)
+	}
+
+	// 2. Cart & Order endpoint matrix
+	healthRec := doHTTPReq(router, http.MethodGet, "/health", "")
+	if healthRec.Code != http.StatusOK || !strings.Contains(healthRec.Body.String(), `"UP"`) {
+		t.Errorf("expected 200 UP on /health, got %d (%s)", healthRec.Code, healthRec.Body.String())
+	}
+	cartRec := doHTTPReq(router, http.MethodPost, "/api/v1/carts", "")
+	if cartRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on empty body create cart, got %d", cartRec.Code)
+	}
+	cartID := decodeJSONMap(t, cartRec)["cart_id"].(string)
+	orderPayID := checkoutCartForTest(t, router, createCartWithItemForTest(t, router))
+
+	endpointCases := []struct {
+		name     string
+		method   string
+		path     string
+		body     string
+		sig      bool
+		wantCode int
+		contains string
+	}{
+		{"unknown route", http.MethodGet, "/api/v1/does-not-exist", "", false, http.StatusNotFound, ""},
+		{"malformed JSON cart", http.MethodPost, "/api/v1/carts", `{invalid`, false, http.StatusBadRequest, ""},
+		{"missing barcode", http.MethodPost, "/api/v1/carts/" + cartID + "/items", `{"quantity":2}`, false, http.StatusBadRequest, ""},
+		{"unknown barcode", http.MethodPost, "/api/v1/carts/" + cartID + "/items", `{"barcode":"UNKNOWN","quantity":1}`, false, http.StatusNotFound, ""},
+		{"add valid item", http.MethodPost, "/api/v1/carts/" + cartID + "/items", `{"barcode":"8934588012112","quantity":2}`, false, http.StatusOK, ""},
+		{"patch valid item", http.MethodPatch, "/api/v1/carts/" + cartID + "/items/8934588012112", `{"quantity":3}`, false, http.StatusOK, ""},
+		{"patch bad JSON", http.MethodPatch, "/api/v1/carts/" + cartID + "/items/8934588012112", `{bad`, false, http.StatusBadRequest, ""},
+		{"delete item", http.MethodDelete, "/api/v1/carts/" + cartID + "/items/8934588012112", "", false, http.StatusOK, ""},
+		{"checkout missing cart_id", http.MethodPost, "/api/v1/orders/checkout", `{}`, false, http.StatusBadRequest, ""},
+		{"checkout missing cart", http.MethodPost, "/api/v1/orders/checkout", `{"cart_id":"CRT-MISSING"}`, false, http.StatusNotFound, ""},
+		{"status missing order", http.MethodGet, "/api/v1/orders/ORD-MISSING/status", "", false, http.StatusNotFound, ""},
+		{"cancel missing order", http.MethodPost, "/api/v1/orders/ORD-MISSING/cancel", "", false, http.StatusNotFound, ""},
+		{"demo /pay simulated", http.MethodPost, "/api/v1/orders/" + orderPayID + "/pay", `{"provider":"SIMULATED"}`, false, http.StatusOK, `"PAID"`},
+		{"webhook bad JSON", http.MethodPost, "/api/v1/webhooks/payment", `{not-json`, true, http.StatusBadRequest, ""},
+		{"webhook zero amount on non-zero order", http.MethodPost, "/api/v1/webhooks/payment", `{"order_id":"` + orderPayID + `","amount":0,"transaction_id":"TX-ZERO"}`, true, http.StatusBadRequest, ""},
+	}
+	for _, tc := range endpointCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hdrs []string
+			if tc.sig {
+				hdrs = []string{"X-Signature", signWebhook(secret, tc.body)}
+			}
+			rec := doHTTPReq(router, tc.method, tc.path, tc.body, hdrs...)
+			if rec.Code != tc.wantCode {
+				t.Errorf("expected %d, got %d (%s)", tc.wantCode, rec.Code, rec.Body.String())
+			}
+			if tc.contains != "" && !strings.Contains(rec.Body.String(), tc.contains) {
+				t.Errorf("expected body to contain %s, got %s", tc.contains, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestHTTP_AdditionalEdgeCases(t *testing.T) {
+	router, secret := setupTestServer()
+
+	rec := doHTTPReq(router, http.MethodPost, "/api/v1/carts", `{}`)
+	if !strings.Contains(rec.Body.String(), `"items":[]`) {
+		t.Errorf("expected non-null empty items array in CreateCart response, got %s", rec.Body.String())
+	}
+	cartID := decodeJSONMap(t, rec)["cart_id"].(string)
+
+	prefix := `{"order_id":"ORD-404","amount":10000,"transaction_id":"TX-1","pad":"`
+	suffix := `"}`
+	padLen := handler.MaxWebhookPayloadBytes - len(prefix) - len(suffix)
+	exact64KB := prefix + strings.Repeat("a", padLen) + suffix
+	over64KB := prefix + strings.Repeat("a", padLen+1) + suffix
+	negBody := `{"order_id":"ORD-1","amount":-100,"transaction_id":"TX-NEG"}`
+	compact := `{"order_id":"ORD-1","amount":10000,"transaction_id":"TX-WS"}`
+	spaced := `{"order_id": "ORD-1", "amount": 10000, "transaction_id": "TX-WS"}`
+
+	if rec := doHTTPReq(router, http.MethodPost, "/api/v1/webhooks/payment", exact64KB, "X-Signature", signWebhook(secret, exact64KB)); rec.Code == http.StatusRequestEntityTooLarge {
+		t.Errorf("expected exact 64KB webhook not to fail with 413, got 413")
+	}
+
+	edgeCases := []struct {
+		name     string
+		method   string
+		path     string
+		body     string
+		hdrs     []string
+		wantCode int
+	}{
+		{"trailing JSON garbage CreateCart", http.MethodPost, "/api/v1/carts", `{"store_id":"S1"} trailing`, nil, http.StatusBadRequest},
+		{"whitespace barcode", http.MethodPost, "/api/v1/carts/" + cartID + "/items", `{"barcode":"   ","quantity":1}`, nil, http.StatusBadRequest},
+		{"whitespace cart_id checkout", http.MethodPost, "/api/v1/orders/checkout", `{"cart_id":"   "}`, nil, http.StatusBadRequest},
+		{"null cart_id checkout", http.MethodPost, "/api/v1/orders/checkout", `{"cart_id":null}`, nil, http.StatusBadRequest},
+		{"trailing JSON checkout", http.MethodPost, "/api/v1/orders/checkout", `{"cart_id":"` + cartID + `"}{"extra":1}`, nil, http.StatusBadRequest},
+		{"unsupported method 405", http.MethodGet, "/api/v1/orders/checkout", "", nil, http.StatusMethodNotAllowed},
+		{"oversized JSON >1MB", http.MethodPost, "/api/v1/carts", `{"store_id":"` + strings.Repeat("A", handler.MaxJSONPayloadBytes+10) + `"}`, nil, http.StatusBadRequest},
+		{"webhook over 64KB", http.MethodPost, "/api/v1/webhooks/payment", over64KB, []string{"X-Signature", signWebhook(secret, over64KB)}, http.StatusRequestEntityTooLarge},
+		{"negative webhook amount", http.MethodPost, "/api/v1/webhooks/payment", negBody, []string{"X-Signature", signWebhook(secret, negBody)}, http.StatusBadRequest},
+		{"uppercase hex X-Signature", http.MethodPost, "/api/v1/webhooks/payment", negBody, []string{"X-Signature", strings.ToUpper(signWebhook(secret, negBody))}, http.StatusUnauthorized},
+		{"duplicate Idempotency-Key headers", http.MethodPost, "/api/v1/orders/checkout", `{"cart_id":"` + cartID + `"}`, []string{"Idempotency-Key", "k1", "Idempotency-Key", "k2"}, http.StatusBadRequest},
+		{"unsupported /pay provider", http.MethodPost, "/api/v1/orders/ORD-1/pay", `{"provider":"INVALID"}`, nil, http.StatusBadRequest},
+		{"whitespace URL barcode", http.MethodPatch, "/api/v1/carts/" + cartID + "/items/%20", `{"quantity":1}`, nil, http.StatusBadRequest},
+		{"whitespace URL cart_id add item", http.MethodPost, "/api/v1/carts/%20/items", `{"barcode":"8934588012112","quantity":1}`, nil, http.StatusBadRequest},
+		{"numeric JSON >MaxInt64", http.MethodPost, "/api/v1/carts/" + cartID + "/items", `{"barcode":"8934588012112","quantity":99999999999999999999999}`, nil, http.StatusBadRequest},
+		{"numeric JSON float", http.MethodPost, "/api/v1/carts/" + cartID + "/items", `{"barcode":"8934588012112","quantity":1.5}`, nil, http.StatusBadRequest},
+		{"numeric JSON scientific notation", http.MethodPost, "/api/v1/carts/" + cartID + "/items", `{"barcode":"8934588012112","quantity":1e5}`, nil, http.StatusBadRequest},
+		{"raw-byte HMAC whitespace mismatch", http.MethodPost, "/api/v1/webhooks/payment", spaced, []string{"X-Signature", signWebhook(secret, compact)}, http.StatusUnauthorized},
+	}
+	for _, tc := range edgeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if rec := doHTTPReq(router, tc.method, tc.path, tc.body, tc.hdrs...); rec.Code != tc.wantCode {
+				t.Errorf("expected %d, got %d (%s)", tc.wantCode, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

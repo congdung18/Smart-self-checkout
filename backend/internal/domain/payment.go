@@ -6,10 +6,11 @@ import (
 )
 
 const (
-	ProviderVietQR       = "VIETQR"
-	ProviderSimulated    = "SIMULATED"
-	PaymentStatusSuccess = "SUCCESS"
-	PaymentStatusFailed  = "FAILED"
+	ProviderVietQR             = "VIETQR"
+	ProviderSimulated          = "SIMULATED"
+	PaymentStatusSuccess       = "SUCCESS"
+	PaymentStatusFailed        = "FAILED"
+	DefaultMaxTransactionIDLen = 64
 )
 
 type PaymentTransaction struct {
@@ -23,6 +24,6 @@ type PaymentTransaction struct {
 }
 
 type PaymentRepository interface {
-	ExistsByTransactionID(ctx context.Context, transactionID string) (bool, error)
+	GetByTransactionID(ctx context.Context, transactionID string) (*PaymentTransaction, error)
 	CreateTransaction(ctx context.Context, tx *PaymentTransaction) error
 }

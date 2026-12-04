@@ -1,6 +1,9 @@
 package domain
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	ErrNotFound               = errors.New("record not found")
@@ -19,4 +22,7 @@ var (
 	ErrDuplicateCallback      = errors.New("duplicate payment transaction callback")
 	ErrIdempotencyKeyConflict = errors.New("idempotency key already used for a different cart")
 	ErrInvalidIdempotencyKey  = errors.New("invalid idempotency key")
+	ErrCartOverflow           = errors.New("cart item quantity or total amount exceeds maximum allowed limit")
+	ErrInvalidStoreID         = fmt.Errorf("store_id must not exceed %d characters", DefaultMaxStoreIDLen)
+	ErrInvalidTransactionID   = fmt.Errorf("transaction_id must not exceed %d characters", DefaultMaxTransactionIDLen)
 )

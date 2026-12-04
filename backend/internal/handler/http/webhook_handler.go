@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"smart-self-checkout/internal/domain"
 	"smart-self-checkout/internal/service"
@@ -45,8 +47,14 @@ func (h *WebhookHandler) HandlePaymentWebhook(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if payload.OrderID == "" || payload.TransactionID == "" || payload.Amount <= 0 {
+	payload.OrderID = strings.TrimSpace(payload.OrderID)
+	payload.TransactionID = strings.TrimSpace(payload.TransactionID)
+	if payload.OrderID == "" || payload.TransactionID == "" || payload.Amount < 0 {
 		RespondError(w, http.StatusBadRequest, "order_id, transaction_id and valid amount are required")
+		return
+	}
+	if utf8.RuneCountInString(payload.TransactionID) > domain.DefaultMaxTransactionIDLen {
+		MapDomainError(w, domain.ErrInvalidTransactionID)
 		return
 	}
 
@@ -57,7 +65,7 @@ func (h *WebhookHandler) HandlePaymentWebhook(w http.ResponseWriter, r *http.Req
 	}
 
 	RespondJSON(w, http.StatusOK, map[string]any{
-		"status":          "SUCCESS",
+		"status":          domain.PaymentStatusSuccess,
 		"order_id":        payload.OrderID,
 		"exit_qr_payload": exitToken,
 	})

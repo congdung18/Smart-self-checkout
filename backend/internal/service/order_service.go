@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"smart-self-checkout/internal/domain"
 	"smart-self-checkout/pkg/exitqr"
@@ -35,8 +36,8 @@ func WithOrderTTL(ttl time.Duration) OrderServiceOption {
 // WithOrderIDPrefix tùy biến tiền tố mã đơn hàng
 func WithOrderIDPrefix(prefix string) OrderServiceOption {
 	return func(s *OrderService) {
-		if prefix != "" {
-			s.orderIDPrefix = prefix
+		if trimmed := strings.TrimSpace(prefix); trimmed != "" {
+			s.orderIDPrefix = trimmed
 		}
 	}
 }
@@ -93,8 +94,13 @@ func NewOrderService(
 	return s
 }
 
+const (
+	defaultOrderRandomBytes = 4
+	simulatedTxPrefix       = "SIM-"
+)
+
 func (s *OrderService) generateOrderID() string {
-	b := make([]byte, 4)
+	b := make([]byte, defaultOrderRandomBytes)
 	_, _ = rand.Read(b)
 	now := time.Now()
 	return fmt.Sprintf("%s-%s-%s", s.orderIDPrefix, now.Format("20060102"), hex.EncodeToString(b))
@@ -103,7 +109,7 @@ func (s *OrderService) generateOrderID() string {
 // Checkout tạo đơn hàng PENDING với TTL có thể cấu hình. Không trừ tồn kho
 func (s *OrderService) Checkout(ctx context.Context, cartID, idempotencyKey string) (*domain.CheckoutResult, error) {
 	idempotencyKey = strings.TrimSpace(idempotencyKey)
-	if len(idempotencyKey) > domain.DefaultMaxIdempotencyKeyLen {
+	if utf8.RuneCountInString(idempotencyKey) > domain.DefaultMaxIdempotencyKeyLen {
 		return nil, domain.ErrInvalidIdempotencyKey
 	}
 
@@ -152,6 +158,11 @@ func (s *OrderService) Checkout(ctx context.Context, cartID, idempotencyKey stri
 		}
 		if len(summary.Items) == 0 {
 			return domain.ErrCartEmpty
+		}
+		for _, it := range summary.Items {
+			if !it.IsActive {
+				return domain.ErrProductInactive
+			}
 		}
 
 		now := time.Now()
@@ -236,10 +247,14 @@ func (s *OrderService) GetStatus(ctx context.Context, orderID string) (*domain.O
 		return nil, err
 	}
 
-	// Lazy TTL check
+	// Lazy TTL check nguyên tử: chỉ chuyển EXPIRED nếu đơn vẫn đang PENDING
 	if order.Status == domain.StatusPending && time.Now().After(order.ExpiresAt) {
-		_ = s.orderRepo.UpdateStatus(ctx, orderID, domain.StatusExpired, nil)
-		order.Status = domain.StatusExpired
+		updated, err := s.orderRepo.MarkExpiredIfPending(ctx, orderID)
+		if err == nil && updated {
+			order.Status = domain.StatusExpired
+		} else if fresh, getErr := s.orderRepo.GetByID(ctx, orderID); getErr == nil {
+			order = fresh
+		}
 	}
 
 	resp := &domain.OrderStatusResponse{
@@ -258,7 +273,8 @@ func (s *OrderService) GetStatus(ctx context.Context, orderID string) (*domain.O
 }
 
 func (s *OrderService) CancelOrder(ctx context.Context, orderID string) error {
-	return s.txManager.ExecTx(ctx, func(txCtx context.Context) error {
+	var isExpired bool
+	err := s.txManager.ExecTx(ctx, func(txCtx context.Context) error {
 		order, _, err := s.orderRepo.GetWithItemsForUpdate(txCtx, orderID)
 		if err != nil {
 			return err
@@ -267,72 +283,35 @@ func (s *OrderService) CancelOrder(ctx context.Context, orderID string) error {
 			return fmt.Errorf("%w: cannot cancel order in %s status", domain.ErrInvalidOrderState, order.Status)
 		}
 		if time.Now().After(order.ExpiresAt) {
-			_ = s.orderRepo.UpdateStatus(txCtx, orderID, domain.StatusExpired, nil)
-			return domain.ErrOrderExpired
+			isExpired = true
+			return s.orderRepo.UpdateStatus(txCtx, orderID, domain.StatusExpired, nil)
 		}
 		return s.orderRepo.UpdateStatus(txCtx, orderID, domain.StatusCancelled, nil)
 	})
+	if err != nil {
+		return err
+	}
+	if isExpired {
+		return domain.ErrOrderExpired
+	}
+	return nil
 }
 
 // SimulatePayment hỗ trợ classroom demo bypass (POST /orders/{id}/pay)
 // Tái sử dụng hàm dùng chung FulfillPayment từ PaymentService
 func (s *OrderService) SimulatePayment(ctx context.Context, orderID string) (*domain.OrderStatusResponse, error) {
-	var exitToken string
-	var err error
-
-	if s.paymentFulfiller != nil {
-		exitToken, err = s.paymentFulfiller.FulfillPayment(ctx, FulfillPaymentParams{
-			OrderID:       orderID,
-			Amount:        0, // demo simulation không bắt buộc check số tiền
-			TransactionID: fmt.Sprintf("SIM-%s", orderID),
-			Provider:      domain.ProviderSimulated,
-		})
-	} else {
-		now := time.Now()
-		err = s.txManager.ExecTx(ctx, func(txCtx context.Context) error {
-			order, items, err := s.orderRepo.GetWithItemsForUpdate(txCtx, orderID)
-			if err != nil {
-				return err
-			}
-
-			if order.Status == domain.StatusPaid {
-				return nil
-			}
-
-			if order.Status == domain.StatusExpired || time.Now().After(order.ExpiresAt) {
-				return domain.ErrOrderExpired
-			}
-
-			if order.Status != domain.StatusPending {
-				return fmt.Errorf("%w: cannot pay order in %s status", domain.ErrInvalidOrderState, order.Status)
-			}
-
-			for _, it := range items {
-				if err := s.productRepo.DecrementStock(txCtx, it.Barcode, it.Quantity); err != nil {
-					return err
-				}
-			}
-
-			if s.paymentRepo != nil {
-				txRecord := &domain.PaymentTransaction{
-					ID:            fmt.Sprintf("SIM-%s", orderID),
-					OrderID:       orderID,
-					Provider:      domain.ProviderSimulated,
-					Amount:        order.TotalAmount,
-					ReferenceMemo: orderID,
-					Status:        domain.PaymentStatusSuccess,
-					CreatedAt:     now,
-				}
-				_ = s.paymentRepo.CreateTransaction(txCtx, txRecord)
-			}
-
-			return s.orderRepo.UpdateStatus(txCtx, orderID, domain.StatusPaid, &now)
-		})
-		if err == nil {
-			exitToken = exitqr.GenerateExitToken(orderID, now, s.hmacSecret)
-		}
+	fulfiller := s.paymentFulfiller
+	if fulfiller == nil {
+		fulfiller = NewPaymentService(s.orderRepo, s.productRepo, s.paymentRepo, s.txManager, s.hmacSecret)
 	}
 
+	exitToken, err := fulfiller.FulfillPayment(ctx, FulfillPaymentParams{
+		OrderID:         orderID,
+		Amount:          0,
+		SkipAmountCheck: true,
+		TransactionID:   simulatedTxPrefix + orderID,
+		Provider:        domain.ProviderSimulated,
+	})
 	if err != nil {
 		return nil, err
 	}
