@@ -13,7 +13,7 @@ import {
   type Order,
   type Status,
 } from '@/lib/checkout';
-import { finish, refresh, run } from '@/lib/session';
+import { finish, refresh, run, updatePayment } from '@/lib/session';
 import { Action, money } from './controls';
 
 export function Payment({
@@ -29,6 +29,7 @@ export function Payment({
   const [bankError, setBankError] = useState('');
   const pending = payment.status === 'PENDING',
     paid = payment.status === 'PAID';
+  const demo = __DEV__ && config.demo;
   useEffect(() => {
     if (!pending) return;
     void run(refresh);
@@ -61,7 +62,9 @@ export function Payment({
           ? 'Thanh toán VietQR'
           : paid
             ? 'Thanh toán thành công'
-            : 'Phiên thanh toán đã kết thúc'}
+            : payment.status === 'EXPIRED'
+              ? 'Phiên thanh toán đã hết hạn'
+              : 'Đã hủy thanh toán'}
       </Text>
       <Card className="items-center gap-4 p-5">
         <Text variant="muted">{order.order_id}</Text>
@@ -70,12 +73,16 @@ export function Payment({
         </Text>
         {pending && (
           <>
-            <Image
-              accessibilityLabel="Mã VietQR thanh toán"
-              resizeMode="contain"
-              source={{ uri: order.vietqr.qr_url }}
-              style={{ width: '100%', height: 224 }}
-            />
+            {demo ? (
+              <Text variant="muted">Chế độ mô phỏng</Text>
+            ) : (
+              <Image
+                accessibilityLabel="Mã VietQR thanh toán"
+                resizeMode="contain"
+                source={{ uri: order.vietqr.qr_url }}
+                style={{ width: '100%', height: 224 }}
+              />
+            )}
             <Badge variant="secondary" className="max-w-full px-3 py-1.5">
               <Text>
                 {seconds
@@ -101,31 +108,48 @@ export function Payment({
       </Card>
       {pending ? (
         <>
-          <Action
-            highlight
-            title="Mở ứng dụng ngân hàng"
-            onPress={() => void openBank()}
-          />
+          {demo ? (
+            <Action
+              highlight
+              title="Mô phỏng thanh toán"
+              disabled={busy}
+              onPress={() => void run(() => updatePayment('pay'))}
+            />
+          ) : (
+            <Action
+              highlight
+              title="Mở ứng dụng ngân hàng"
+              onPress={() => void openBank()}
+            />
+          )}
           {!!bankError && (
             <Alert icon={CircleAlert} variant="destructive">
               <AlertDescription>{bankError}</AlertDescription>
             </Alert>
           )}
-          {__DEV__ && config.demo && (
+          <Action
+            subtle
+            title="Hủy thanh toán"
+            disabled={busy}
+            onPress={() => void run(() => updatePayment('cancel'))}
+          />
+        </>
+      ) : (
+        <>
+          <Action
+            title={paid ? 'Hoàn tất' : 'Trở lại giỏ hàng'}
+            disabled={busy}
+            onPress={() => void run(finish)}
+          />
+          {!paid && (
             <Action
               subtle
-              title="Mô phỏng thanh toán"
+              title="Bắt đầu với giỏ trống"
               disabled={busy}
-              onPress={() => void run(() => refresh(true))}
+              onPress={() => void run(() => finish(false))}
             />
           )}
         </>
-      ) : (
-        <Action
-          title={paid ? 'Hoàn tất' : 'Trở lại giỏ hàng'}
-          disabled={busy}
-          onPress={() => void run(finish)}
-        />
       )}
     </View>
   );

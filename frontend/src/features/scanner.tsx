@@ -6,7 +6,7 @@ import * as Haptics from 'expo-haptics';
 import { Barcode } from 'lucide-react-native';
 import { Input } from '@/components/ui/input';
 import { Text } from '@/components/ui/text';
-import { acceptScan } from '@/lib/checkout';
+import { acceptScan, barcodeMaxLength } from '@/lib/checkout';
 import { edit, run, useShop } from '@/lib/session';
 import { Action, money } from './controls';
 
@@ -84,7 +84,7 @@ export function Scanner({ close }: { close: () => void }) {
       <Input
         accessibilityLabel="Mã vạch"
         value={code}
-        maxLength={64}
+        maxLength={barcodeMaxLength}
         placeholder="Mã trên bao bì"
         onChangeText={setCode}
         onSubmitEditing={() => scan(code)}

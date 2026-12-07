@@ -1,22 +1,31 @@
+import Constants from 'expo-constants';
+
+const checkout = Constants.expoConfig?.extra?.checkout as
+  | { api?: string; store?: string; bankSchemes?: string; demo: boolean }
+  | undefined;
+
 export const config = {
-  api: process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/$/, ''),
-  store: process.env.EXPO_PUBLIC_STORE_ID?.trim(),
-  bankSchemes: (process.env.EXPO_PUBLIC_BANK_SCHEMES ?? '')
+  api: checkout?.api?.trim().replace(/\/$/, ''),
+  store: checkout?.store?.trim(),
+  bankSchemes: (checkout?.bankSchemes ?? '')
     .toLowerCase()
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
-  demo: process.env.EXPO_PUBLIC_DEMO_PAYMENT === 'true',
+  demo: checkout?.demo === true,
   pollMs: 2000,
   scanMs: 500,
   timeoutMs: 15000,
 };
+
+export const barcodeMaxLength = 64; // products.barcode in the Phase 1 schema
 
 export type Item = {
   barcode: string;
   name: string;
   price: number;
   quantity: number;
+  subtotal?: number;
 };
 export type Cart = { cart_id: string; items: Item[]; total_amount: number };
 export type Order = {
@@ -53,8 +62,9 @@ export function cartFrom(value: unknown): Cart {
     return {
       barcode: string(i.barcode),
       name: string(i.name ?? i.product_name),
-      price: amount(i.price ?? i.unit_price),
+      price: amount(i.unit_price ?? i.price),
       quantity,
+      ...(i.subtotal === undefined ? {} : { subtotal: amount(i.subtotal) }),
     };
   });
   return {
@@ -77,8 +87,10 @@ export function orderFrom(value: unknown): Order {
     vietqr: { qr_url, deep_link: string(qr.deep_link) },
   };
 }
-export function statusFrom(value: unknown): Status {
+export function statusFrom(value: unknown, orderId?: string): Status {
   const o = record(value);
+  if (orderId !== undefined && o.order_id !== orderId)
+    throw Error('Trạng thái trả về cho đơn hàng khác.');
   if (o.status === 'PAID')
     return {
       status: o.status,
@@ -102,8 +114,11 @@ export function bankLinkAllowed(link: string) {
   );
 }
 export class ApiError extends Error {
-  constructor(public status: number) {
-    super('Máy chủ trả về lỗi (' + status + ').');
+  constructor(
+    public status: number,
+    public detail?: string,
+  ) {
+    super(detail || 'Máy chủ trả về lỗi (' + status + ').');
   }
 }
 export async function request(
@@ -125,7 +140,14 @@ export async function request(
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    if (!response.ok) throw new ApiError(response.status);
+    if (!response.ok) {
+      const body =
+        response.status < 500 ? await response.json().catch(() => null) : null;
+      throw new ApiError(
+        response.status,
+        typeof body?.error === 'string' ? body.error : undefined,
+      );
+    }
     return response.status === 204 ? null : await response.json();
   } finally {
     clearTimeout(timer);
@@ -138,7 +160,7 @@ export function acceptScan(
 ) {
   return (
     !!code.trim() &&
-    code.length <= 64 &&
+    code.length <= barcodeMaxLength &&
     (previous.code !== code || time - previous.time >= config.scanMs)
   );
 }

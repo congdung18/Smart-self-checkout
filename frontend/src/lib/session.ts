@@ -3,6 +3,7 @@ import { uuid } from 'expo';
 import { create } from 'zustand';
 import {
   ApiError,
+  barcodeMaxLength,
   cartFrom,
   config,
   orderFrom,
@@ -47,15 +48,17 @@ function current() {
   if (!session) throw Error('Chưa mở giỏ hàng.');
   return session;
 }
-export async function start() {
-  if (!config.store || !config.api)
-    throw Error(
-      'Cần cấu hình địa chỉ API và mã cửa hàng trong frontend/.env.local.',
-    );
-  const cart = cartFrom(
-    await request('/carts', 'POST', { store_id: config.store }),
+async function createCart() {
+  return cartFrom(
+    await request(
+      '/carts',
+      'POST',
+      config.store ? { store_id: config.store } : {},
+    ),
   );
-  await save({ cart });
+}
+export async function start() {
+  await save({ cart: await createCart() });
 }
 export async function restore() {
   const saved = await AsyncStorage.getItem(storageKey);
@@ -70,36 +73,51 @@ export async function restore() {
   } else await start();
   useShop.setState({ ready: true });
 }
-const id = encodeURIComponent;
+const cartPath = (id: string) => '/carts/' + encodeURIComponent(id);
+const orderPath = (id: string) => '/orders/' + encodeURIComponent(id);
+
+async function addItem(cartId: string, barcode: string, quantity: number) {
+  return cartFrom(
+    await request(cartPath(cartId) + '/items', 'POST', { barcode, quantity }),
+  );
+}
+
 export async function edit(code: string, quantity?: number) {
   const s = current();
   if (s.key || s.order) throw Error('Giỏ hàng đang thanh toán.');
-  const path = '/carts/' + id(s.cart.cart_id) + '/items';
-  let response;
+  const path = cartPath(s.cart.cart_id) + '/items';
+  let cart: Cart;
   if (quantity === undefined) {
-    if (!code.trim() || code.length > 64) throw Error('Mã vạch không hợp lệ.');
+    if (!code.trim() || code.length > barcodeMaxLength)
+      throw Error('Mã vạch không hợp lệ.');
     try {
-      response = await request(path, 'POST', { barcode: code, quantity: 1 });
+      cart = await addItem(s.cart.cart_id, code, 1);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404)
+      if (
+        e instanceof ApiError &&
+        e.status === 404 &&
+        e.detail === 'product not found'
+      )
         throw Error('Không tìm thấy sản phẩm mang mã ' + code + '.');
       throw e;
     }
   } else {
     if (!Number.isSafeInteger(quantity) || quantity < 0)
       throw Error('Số lượng không hợp lệ.');
-    response = await request(
-      path + '/' + id(code),
-      quantity ? 'PATCH' : 'DELETE',
-      quantity ? { quantity } : undefined,
+    cart = cartFrom(
+      await request(
+        path + '/' + encodeURIComponent(code),
+        quantity ? 'PATCH' : 'DELETE',
+        quantity ? { quantity } : undefined,
+      ),
     );
   }
-  await save({ cart: cartFrom(response) });
+  await save({ cart });
 }
 export async function abandon() {
   const s = current();
   if (s.key || s.order) throw Error('Giỏ hàng đang thanh toán.');
-  await request('/carts/' + id(s.cart.cart_id), 'DELETE');
+  await request(cartPath(s.cart.cart_id), 'DELETE');
   await save(null);
 }
 export async function checkout() {
@@ -107,37 +125,78 @@ export async function checkout() {
   if (s.order || !s.cart.items.length) return;
   const key = s.key ?? uuid.v4();
   await save({ ...s, key });
-  let order: Order;
+  let response: unknown;
   try {
-    order = orderFrom(
-      await request(
-        '/orders/checkout',
-        'POST',
-        { cart_id: s.cart.cart_id },
-        key,
-      ),
+    response = await request(
+      '/orders/checkout',
+      'POST',
+      { cart_id: s.cart.cart_id },
+      key,
     );
   } catch (error) {
-    if (error instanceof ApiError && [400, 422].includes(error.status))
+    if (error instanceof ApiError && [400, 409, 422].includes(error.status))
       await save({ cart: s.cart });
     throw error;
   }
-  await save({ ...s, key, order, payment: { status: 'PENDING' } });
+  const order = orderFrom(response);
+  const payment =
+    record(response).status === 'PAID'
+      ? await fetchStatus(order.order_id)
+      : statusFrom(response, order.order_id);
+  await save({ ...s, key, order, payment });
 }
-export async function refresh(simulate = false) {
+
+async function fetchStatus(orderId: string) {
+  return statusFrom(await request(orderPath(orderId) + '/status'), orderId);
+}
+
+export async function refresh() {
   const s = current();
   if (!s.order || s.payment?.status !== 'PENDING') return;
-  const path = '/orders/' + id(s.order.order_id);
-  const payment = statusFrom(
-    simulate && __DEV__ && config.demo
-      ? await request(path + '/pay', 'POST', { provider: 'SIMULATED' })
-      : await request(path + '/status'),
-  );
+  const payment = await fetchStatus(s.order.order_id);
   if (payment.status !== 'PENDING') await save({ ...s, payment });
 }
-export async function finish() {
+
+export async function updatePayment(action: 'cancel' | 'pay') {
   const s = current();
-  if (s.payment?.status === 'PAID') await save(null);
-  else if (s.payment?.status === 'EXPIRED' || s.payment?.status === 'CANCELLED')
-    await save({ cart: s.cart });
+  if (!s.order || s.payment?.status !== 'PENDING') return;
+  if (action === 'pay' && (!__DEV__ || !config.demo)) return;
+  const orderId = s.order.order_id;
+  try {
+    const response = await request(
+      orderPath(orderId) + '/' + action,
+      'POST',
+      action === 'pay' ? { provider: 'SIMULATED' } : undefined,
+    );
+    await save({ ...s, payment: statusFrom(response, orderId) });
+  } catch (error) {
+    if (!(error instanceof ApiError) || ![409, 410].includes(error.status))
+      throw error;
+    await refresh();
+    if (useShop.getState().session?.payment?.status === 'PENDING') throw error;
+  }
+}
+
+export async function finish(keepItems = true) {
+  const s = current();
+  if (s.payment?.status === 'PAID') {
+    await save(null);
+    return;
+  }
+  if (s.payment?.status !== 'EXPIRED' && s.payment?.status !== 'CANCELLED')
+    return;
+
+  // Checkout closes the server cart even when the payment expires.
+  let cart = await createCart();
+  const replacementId = cart.cart_id;
+  try {
+    if (keepItems) {
+      for (const item of s.cart.items)
+        cart = await addItem(replacementId, item.barcode, item.quantity);
+    }
+    await save({ cart });
+  } catch (error) {
+    void request(cartPath(replacementId), 'DELETE').catch(() => {});
+    throw error;
+  }
 }

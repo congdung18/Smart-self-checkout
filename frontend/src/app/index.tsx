@@ -130,7 +130,16 @@ export default function Home() {
                           <Text className="flex-1 font-semibold">
                             {item.name}
                           </Text>
-                          <Text>{money(item.price)} / món</Text>
+                          <View className="items-end">
+                            {item.subtotal !== undefined && (
+                              <Text className="font-semibold">
+                                {money(item.subtotal)}
+                              </Text>
+                            )}
+                            <Text variant="muted">
+                              {money(item.price)} / món
+                            </Text>
+                          </View>
                         </View>
                         <View className="flex-row items-center gap-3">
                           <Action
