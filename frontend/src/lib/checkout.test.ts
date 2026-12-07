@@ -20,6 +20,16 @@ test('preserves server totals and rejects invalid quantities', () => {
 });
 test('requires a receipt for a paid order and a valid expiry for checkout', () => {
   expect(() => statusFrom({ status: 'PAID' })).toThrow();
+  expect(() =>
+    statusFrom(
+      {
+        order_id: 'other',
+        status: 'PAID',
+        receipt: { exit_qr_payload: 'receipt' },
+      },
+      'order',
+    ),
+  ).toThrow();
   expect(statusFrom({ status: 'EXPIRED' })).toEqual({ status: 'EXPIRED' });
   expect(() =>
     orderFrom({ order_id: 'order', expires_at: 'invalid', vietqr: {} }),
