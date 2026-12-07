@@ -1,0 +1,15 @@
+appId: ${APP_ID}
+---
+- assertVisible: "Quét sản phẩm"
+- tapOn: "Quét sản phẩm"
+- tapOn: "Mã vạch"
+- inputText: ${PRODUCT_BARCODE}
+- hideKeyboard
+- tapOn: "Thêm vào giỏ"
+- assertVisible: "Đã thêm .*"
+- tapOn: "Xem giỏ hàng"
+- tapOn: "Thanh toán · .*"
+- assertVisible: "Thanh toán VietQR"
+- tapOn: "Mô phỏng thanh toán"
+- assertVisible: "Thanh toán thành công"
+- assertVisible: "Xuất trình mã này tại cổng ra."

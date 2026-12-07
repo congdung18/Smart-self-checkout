@@ -1,0 +1,30 @@
+module.exports = {
+  darkMode: 'class',
+  content: ['./src/**/*.{ts,tsx}'],
+  presets: [require('nativewind/preset')],
+  theme: {
+    extend: {
+      colors: {
+        background: '#F2F6F1',
+        foreground: '#172B20',
+        primary: '#00633F',
+        'primary-foreground': '#FFFFFF',
+        card: '#FFFFFF',
+        'card-foreground': '#172B20',
+        muted: '#E8F1E9',
+        'muted-foreground': '#486052',
+        border: '#D2E0D4',
+        input: '#9DB5A4',
+        ring: '#08794C',
+        accent: '#E1F3E3',
+        'accent-foreground': '#124631',
+        destructive: '#A7352B',
+        secondary: '#FBE36B',
+        'secondary-foreground': '#243119',
+        popover: '#FFFFFF',
+        'popover-foreground': '#172B20',
+      },
+    },
+  },
+  plugins: [require('tailwindcss-animate')],
+};
