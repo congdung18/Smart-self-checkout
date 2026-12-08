@@ -21,7 +21,7 @@ export function Payment({
   payment,
   busy,
 }: {
-  order: Order;
+  order: Order | Pick<Order, 'order_id'>;
   payment: Status;
   busy: boolean;
 }) {
@@ -32,22 +32,23 @@ export function Payment({
   const demo = __DEV__ && config.demo;
   useEffect(() => {
     if (!pending) return;
-    void run(refresh);
-    const poll = setInterval(() => void run(refresh), config.pollMs);
+    void refresh();
+    const poll = setInterval(() => void refresh(), config.pollMs);
     const clock = setInterval(() => setNow(Date.now()), 1000);
     return () => {
       clearInterval(poll);
       clearInterval(clock);
     };
   }, [pending, order.order_id]);
-  const seconds = Math.max(
-    0,
-    Math.ceil((Date.parse(order.expires_at) - now) / 1000),
-  );
+  const details = 'vietqr' in order ? order : undefined;
+  const expiresAt = details ? Date.parse(details.expires_at) : 0;
+  const seconds = Math.max(0, Math.ceil((expiresAt - now) / 1000));
+  const canPay = pending && seconds > 0;
   async function openBank() {
+    if (!pending || !details || Date.now() >= expiresAt) return;
     try {
-      if (!bankLinkAllowed(order.vietqr.deep_link)) throw Error();
-      await Linking.openURL(order.vietqr.deep_link);
+      if (!bankLinkAllowed(details.vietqr.deep_link)) throw Error();
+      await Linking.openURL(details.vietqr.deep_link);
       setBankError('');
     } catch {
       setBankError(
@@ -68,20 +69,24 @@ export function Payment({
       </Text>
       <Card className="items-center gap-4 p-5">
         <Text variant="muted">{order.order_id}</Text>
-        <Text className="text-3xl font-bold text-primary">
-          {money(order.total_amount)}
-        </Text>
+        {details && (
+          <Text className="text-3xl font-bold text-primary">
+            {money(details.total_amount)}
+          </Text>
+        )}
         {pending && (
           <>
-            {demo ? (
-              <Text variant="muted">Chế độ mô phỏng</Text>
-            ) : (
-              <Image
-                accessibilityLabel="Mã VietQR thanh toán"
-                resizeMode="contain"
-                source={{ uri: order.vietqr.qr_url }}
-                style={{ width: '100%', height: 224 }}
-              />
+            {canPay && details && (
+              demo ? (
+                <Text variant="muted">Chế độ mô phỏng</Text>
+              ) : (
+                <Image
+                  accessibilityLabel="Mã VietQR thanh toán"
+                  resizeMode="contain"
+                  source={{ uri: details.vietqr.qr_url }}
+                  style={{ width: '100%', height: 224 }}
+                />
+              )
             )}
             <Badge variant="secondary" className="max-w-full px-3 py-1.5">
               <Text>
@@ -90,7 +95,7 @@ export function Payment({
                     Math.floor(seconds / 60) +
                     ':' +
                     String(seconds % 60).padStart(2, '0')
-                  : 'Đang kiểm tra trạng thái đơn…'}
+                  : 'Đang xác nhận trạng thái đơn…'}
               </Text>
             </Badge>
           </>
@@ -108,21 +113,24 @@ export function Payment({
       </Card>
       {pending ? (
         <>
-          {demo ? (
-            <Action
-              highlight
-              title="Mô phỏng thanh toán"
-              disabled={busy}
-              onPress={() => void run(() => updatePayment('pay'))}
-            />
-          ) : (
-            <Action
-              highlight
-              title="Mở ứng dụng ngân hàng"
-              onPress={() => void openBank()}
-            />
+          {details && (
+            demo ? (
+              <Action
+                highlight
+                title="Mô phỏng thanh toán"
+                disabled={busy || !canPay}
+                onPress={() => void run(() => updatePayment('pay'))}
+              />
+            ) : (
+              <Action
+                highlight
+                title="Mở ứng dụng ngân hàng"
+                disabled={busy || !canPay}
+                onPress={() => void openBank()}
+              />
+            )
           )}
-          {!!bankError && (
+          {canPay && !!bankError && (
             <Alert icon={CircleAlert} variant="destructive">
               <AlertDescription>{bankError}</AlertDescription>
             </Alert>

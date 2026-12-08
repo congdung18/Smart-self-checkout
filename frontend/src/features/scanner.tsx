@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
-import { AppState, View } from 'react-native';
-import { CameraView, useCameraPermissions } from 'expo-camera';
+import { AppState, Platform, View } from 'react-native';
+import { CameraView, useCameraPermissions, type BarcodeSettings } from 'expo-camera';
 import { useAudioPlayer } from 'expo-audio';
 import * as Haptics from 'expo-haptics';
 import { Barcode } from 'lucide-react-native';
@@ -9,6 +9,8 @@ import { Text } from '@/components/ui/text';
 import { acceptScan, barcodeMaxLength } from '@/lib/checkout';
 import { edit, run, useShop } from '@/lib/session';
 import { Action, money } from './controls';
+
+const webBarcodeSettings: BarcodeSettings = { barcodeTypes: ['ean8', 'ean13'] };
 
 export function Scanner({ close }: { close: () => void }) {
   const [permission, ask] = useCameraPermissions();
@@ -30,7 +32,8 @@ export function Scanner({ close }: { close: () => void }) {
     previous.current = { code: value, time };
     void run(async () => {
       await edit(value);
-      const cart = useShop.getState().session!.cart;
+      const cart = useShop.getState().session?.cart;
+      if (!cart) return;
       const item = cart.items.find((entry) => entry.barcode === value);
       setCode('');
       setNotice(
@@ -55,6 +58,7 @@ export function Scanner({ close }: { close: () => void }) {
           <CameraView
             style={{ width: '100%', height: '100%' }}
             facing="back"
+            barcodeScannerSettings={Platform.OS === 'web' ? webBarcodeSettings : undefined}
             onMountError={() => setCameraError(true)}
             onBarcodeScanned={notice ? undefined : ({ data }) => scan(data)}
           />

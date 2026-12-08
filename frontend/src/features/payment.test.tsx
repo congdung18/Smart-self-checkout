@@ -1,7 +1,8 @@
 import { expect, jest, test } from '@jest/globals';
-import { render } from '@testing-library/react-native';
+import { act, render } from '@testing-library/react-native';
 import { Payment } from './payment';
 import { config } from '@/lib/checkout';
+import { refresh, run } from '@/lib/session';
 
 jest.mock('lucide-react-native', () => ({ CircleAlert: () => null }));
 jest.mock('@/lib/session', () => ({
@@ -33,7 +34,7 @@ test('demo checkout skips the external VietQR image and offers simulated payment
         order={{
           order_id: 'order',
           total_amount: 10000,
-          expires_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
           vietqr: {
             qr_url: 'https://example.invalid/qr',
             deep_link: 'vietqr://pay',
@@ -46,8 +47,44 @@ test('demo checkout skips the external VietQR image and offers simulated payment
     expect(screen.getByText('Mô phỏng thanh toán')).toBeTruthy();
     expect(screen.queryByLabelText('Mã VietQR thanh toán')).toBeNull();
     expect(screen.queryByText('Mở ứng dụng ngân hàng')).toBeNull();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(run).not.toHaveBeenCalled();
     await screen.unmount();
   } finally {
     config.demo = previousDemo;
+  }
+});
+
+test('hides VietQR at zero and keeps checking until the backend confirms payment', async () => {
+  jest.useFakeTimers();
+  const previousDemo = config.demo;
+  config.demo = false;
+  try {
+    const order = {
+      order_id: 'order',
+      total_amount: 10000,
+      expires_at: new Date(Date.now() + 1000).toISOString(),
+      vietqr: { qr_url: 'https://example.invalid/qr', deep_link: 'https://example.invalid/pay' },
+    };
+    const screen = await render(
+      <Payment order={order} payment={{ status: 'PENDING' }} busy={false} />,
+    );
+    expect(screen.getByLabelText('Mã VietQR thanh toán')).toBeTruthy();
+    await act(async () => { jest.advanceTimersByTime(config.pollMs); });
+    expect(screen.queryByLabelText('Mã VietQR thanh toán')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Mở ứng dụng ngân hàng', disabled: true })).toBeTruthy();
+    expect(screen.getByText('Đang xác nhận trạng thái đơn…')).toBeTruthy();
+    await screen.rerender(
+      <Payment
+        order={order}
+        payment={{ status: 'PAID', receipt: { exit_qr_payload: 'receipt' } }}
+        busy={false}
+      />,
+    );
+    expect(screen.getByText('Thanh toán thành công')).toBeTruthy();
+    await screen.unmount();
+  } finally {
+    config.demo = previousDemo;
+    jest.useRealTimers();
   }
 });

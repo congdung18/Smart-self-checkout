@@ -29,17 +29,21 @@ import {
   run,
   start,
   useShop,
+  watchSession,
 } from '@/lib/session';
 
 export default function Home() {
-  const { session, ready, busy, error } = useShop();
+  const { session, ready, busy, error, pollError, recovery } = useShop();
   const [scanning, setScanning] = useState(false);
   useEffect(() => {
+    const unwatch = watchSession();
     void run(restore);
+    return unwatch;
   }, []);
   const cart = session?.cart;
   const count = cart?.items.reduce((sum, item) => sum + item.quantity, 0) ?? 0;
   const locked = busy || !!session?.key;
+  const visibleError = error || pollError;
   return (
     <SafeAreaView className="flex-1 bg-primary" edges={['top']}>
       <View className="w-full max-w-lg self-center flex-row items-center gap-3 px-5 py-4">
@@ -63,13 +67,27 @@ export default function Home() {
           contentContainerStyle={{ alignItems: 'center', paddingBottom: 32 }}
         >
           <View className="w-full max-w-lg gap-5 px-5 pt-6">
-            {!!error && (
+            {!!visibleError && (
               <Alert icon={CircleAlert} variant="destructive">
-                <AlertDescription>{error}</AlertDescription>
+                <AlertDescription>{visibleError}</AlertDescription>
               </Alert>
             )}
-            {session?.order && session.payment ? (
+            {recovery ? (
+              <>
+                <Text>
+                  {recovery === 'missing-cart'
+                    ? 'Giỏ hàng này không còn tồn tại.'
+                    : 'Không thể khôi phục phiên mua sắm đã lưu.'}
+                </Text>
+                <Action
+                  title="Mở giỏ mới"
+                  disabled={busy}
+                  onPress={() => void run(start)}
+                />
+              </>
+            ) : session?.order && session.payment ? (
               <Payment
+                key={session.order.order_id}
                 order={session.order}
                 payment={session.payment}
                 busy={busy}
@@ -101,7 +119,7 @@ export default function Home() {
                       <ActivityIndicator accessibilityLabel="Đang mở giỏ hàng" />
                     ) : (
                       <Action
-                        title="Mở giỏ hàng"
+                        title={!ready && error ? 'Thử lại' : 'Mở giỏ hàng'}
                         onPress={() => void run(ready ? start : restore)}
                       />
                     )}
