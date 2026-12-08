@@ -1,0 +1,37 @@
+{
+  "expo": {
+    "name": "Smart Self-Checkout",
+    "slug": "smart-self-checkout",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "smartselfcheckout",
+    "userInterfaceStyle": "light",
+    "web": {
+      "output": "single"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-camera",
+        {
+          "barcodeScannerEnabled": true,
+          "recordAudioAndroid": false,
+          "microphonePermission": false,
+          "cameraPermission": "Cho phép quét mã vạch sản phẩm."
+        }
+      ],
+      [
+        "expo-audio",
+        {
+          "enableBackgroundPlayback": false,
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true,
+      "reactCompiler": true
+    }
+  }
+}

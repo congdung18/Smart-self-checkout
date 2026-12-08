@@ -57,8 +57,20 @@ The `main` branch is protected by repository rulesets (`Protect main branch (Tea
    docker compose up -d
    ```
 
-3. **Expose Local Go API for Real-Phone Testing (Expo Go)**:
+3. **Run the Go API**:
+   Set `DATABASE_URL`, `VIETQR_BANK_ID`, `VIETQR_ACCOUNT_NO`, `VIETQR_ACCOUNT_NAME` and the signing secrets in the root `.env`, then run:
    ```bash
-   cloudflared tunnel --url http://localhost:8080
-   # Set EXPO_PUBLIC_API_URL in .env to the generated https:// URL + /api/v1
+   go -C backend run ./cmd/api
    ```
+
+   For an existing PostgreSQL volume, apply any missing SQL files in `infra/migrations/` in order. Docker runs the initialization scripts when creating a new volume.
+
+4. **Expose Local Go API for Real-Phone Testing (Expo Go)**:
+   ```bash
+   # Keep the Go API running in another terminal, then expose port 8080:
+   cloudflared tunnel --url http://localhost:8080
+   ```
+
+   Copy the generated `https://...trycloudflare.com` URL and set `EXPO_PUBLIC_API_URL` in the root `.env` to that URL followed by `/api/v1` (for example, `https://<tunnel-host>/api/v1`). The Expo app reads configuration from the root `.env`, not `frontend/.env.local`. Check the tunnel with `https://<tunnel-host>/health`, then restart Expo so it loads the updated setting. If the quick-tunnel URL changes, update `.env` and restart Expo again.
+
+   Cloudflare exposes only the API. If the phone is on a different network, start Expo/Metro with `cd frontend && npm start -- --tunnel` in a separate terminal as well. If testing the web app, add its exact origin to `CORS_ORIGINS` in the root `.env` and restart the API; native Expo Go does not use CORS. Use this public tunnel only with development/demo data.
