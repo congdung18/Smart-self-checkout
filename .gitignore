@@ -3,11 +3,16 @@
 .env.local
 .env.*.local
 
-# Go backend
+# Go backend & binaries
 bin/
 *.exe
+*.exe~
+*.dll
+*.so
+*.dylib
 *.out
 coverage.out
+coverage.html
 
 # React Native / Expo
 node_modules/
@@ -15,10 +20,17 @@ node_modules/
 dist/
 web-build/
 
-# OS & Editors
+# IDE & OS
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db
 *.log
 
-# Run time
+# Runtime artifacts
 .runtime/
+
+# Private local documents & notes (never push to remote)
+docs/backend-architecture-deepdive.md
+docs/private/
+*.private.md
