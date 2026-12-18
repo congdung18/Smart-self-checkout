@@ -44,7 +44,7 @@ flowchart TD
 3. **Never hardcode secrets, URLs, or credentials** — keep placeholders blank in `.env.example`.
 4. **Never log or persist raw `exit_qr_payload`:**
    - Backend must never log or store raw QR payloads.
-   - Frontend keeps validated QR + `exit_expires_at` in tab memory only; `sessionStorage` stores only pending finish retry state (`idempotency_key`, `scan_token`, `scanned_barcodes`).
+   - Keep the validated QR and `exit_expires_at` in tab B memory only. Use one `sessionStorage` entry for either the pending finish request or `OPEN(attempt_id)`.
 5. **Default-off demo/simulator gates:** `ENABLE_DEMO_PAYMENT`, `ENABLE_EXIT_SIMULATOR`, and `EXPO_PUBLIC_ENABLE_EXIT_SIMULATOR` must default to `false` (disabled API routes return `404`).
 6. **Git discipline:** Never push directly to `main`; use `action: brief introduction` commit messages; target **Squash and merge**.
 
@@ -92,13 +92,13 @@ flowchart TD
        - `action: "start"` (`{ action: "start", exit_qr_payload }`): revalidate QR, prior exit, store, and expiry → `200 { scan_token, finish_by }`. Does not write to DB.
        - `action: "finish"` (`{ action: "finish", scan_token, scanned_barcodes }`): validate token signature, key, store, paid order, and trimmed barcodes (`1..64` chars, non-empty). Inside `ExecTx` with `SELECT ... FOR UPDATE` on `orders`:
          1. Resolve `idempotency_key` *before* prior-exit or deadline checks: identical `(order_id, ordered scanned_barcodes)` returns `200` with saved `{ attempt_id, order_id, checked_at, result, comparison }`; changed input returns `409 IDEMPOTENCY_CONFLICT`.
-         2. Check prior `MATCH` (`409 EXIT_ALREADY_CONFIRMED` + `confirmed_at`) and `NOW() <= finish_by` (`410 SCAN_DEADLINE_EXCEEDED`).
+         2. Reject a prior `MATCH` with `409 EXIT_ALREADY_CONFIRMED` and `confirmed_at`. After acquiring the order lock, reject `clock_timestamp() >= finish_by` with `410 SCAN_DEADLINE_EXCEEDED`.
          3. Compare union of `order_items` and `scanned_barcodes` (`delta = scanned - expected` → `MATCH` / `MISSING` / `EXCESS` / `UNEXPECTED`; snapshot names first, then catalog names, else `null`). All rows must be `MATCH` for overall `MATCH`.
          4. Insert into `exit_scan_attempts` (`uq_exit_match_order` enforces at most one `MATCH` per order) and return `201`.
   4. **Errors & Contracts:**
      - Implement exact Phase 2 error codes in `docs/ssc-phase2.md` Section 3 (`400`/`403`/`409`/`410`/`422`/`500`/`503`) with `{ error, confirmed_at? }`.
      - Update `docs/api-contracts.json`.
-  5. **Tests:** Unit tests + live Postgres `integration_test.go` covering invalid/expired QR, wrong store, unpaid order, mid-scan QR expiry before `finish_by`, deadline exceeded, concurrent `finish` races yielding 1 `MATCH`, and `200` replay after expiry.
+  5. **Tests:** Unit tests + live Postgres `integration_test.go` covering invalid/expired QR, wrong store, unpaid order, mid-scan QR expiry before `finish_by`, deadline exceeded, concurrent `finish` requests with distinct keys yielding one `MATCH`, and `200` replay after expiry.
 - **Verification (DoD):**
   - `go -C backend vet ./...`
   - `go -C backend test -v -race -count=1 ./...` passes against migrated PostgreSQL 16 (zero skips in CI).
@@ -115,10 +115,14 @@ flowchart TD
   3. **Tab B (`frontend/src/app/exit-simulator.tsx` + feature modules):**
      - **W5 (Preview):** Paste `exit_qr_payload` → `POST /exit-simulator/preview`. Store validated QR + `exit_expires_at` in memory only (never persist raw QR).
      - **W6 (Virtual Conveyor):** Load `GET /exit-simulator/products`. Let shopper add/remove units to build a batch (each unit has a unique local ID, supporting duplicate products and manual barcode entry). **Start conveyor** locks the non-empty batch, calls `action: "start"`, and starts belt motion only after `200 { scan_token, finish_by }`. Record each unit ID once when crossing the fixed reader; support **unreadable item pause & reposition** (never skip unread items) and **Cancel** before submission.
-     - **W7 (Finish & Crash-Safe Retry):** After last unit clears the reader, auto-enter `VERIFYING` (disable edits, cancel, restart), save `{ idempotency_key, scan_token, scanned_barcodes }` in tab B's `sessionStorage`, and send `action: "finish"`. On timeout, 5xx, or browser refresh, retry the saved request unchanged (even after QR expiry), ignore stale responses, and clear pending `sessionStorage` on definitive result / `409` / `410`.
-     - **W8 (Discrepancy & Rescan):** On `MISMATCH`, block exit, display per-barcode `expected`, `scanned`, `delta`, `status`, and show **Quét lại hàng hóa** (clears belt/scan list, keeps validated QR in memory, restarts W6–W7 with a fresh UUID v4 key and no new preview; if QR expired, end session) and **Hủy phiên** (clears QR, scan list, and results back to W5).
+     - **W7 (Finish & Crash-Safe Retry):** Enter `VERIFYING` after the last unit. Lock edits, cancel and restart. Save `{ idempotency_key, scan_token, scanned_barcodes }` in tab B’s `sessionStorage` before sending `finish`. On timeout, 5xx or refresh, retry the pending request unchanged, even after expiry. Ignore stale responses.
+       - On `MATCH` (201 or replayed 200), atomically replace the pending entry with `OPEN(attempt_id)`. Restore that display on refresh without reopening the gate. Clear it before the next shopper.
+       - Clear pending state on other definitive responses. On 409 or 410, stop and clear the session.
+     - **W8 (Discrepancy & Rescan):** On `MISMATCH`, block exit, show `expected`, `scanned`, `delta` and `status` per barcode, and display **Quét lại hàng hóa** and **Hủy phiên**.
+       - Rescan clears the belt and scan list. If the QR expired, end the session. If refresh erased the QR, return to W5 for the same receipt. Otherwise repeat W6–W7 with the cached QR and a fresh UUID v4 key, skipping preview.
+       - Cancel clears the QR, scan list and results, then returns to W5.
   4. **Tests (`frontend/src/**/*.test.ts(x)`):**
-     - Cover empty belt guard, duplicate identical units, unreadable item pause/retry, manual unknown barcode, `VERIFYING` UI locks, page refresh recovery after lost `MATCH`, and single gate opening.
+     - Cover empty belt guard, duplicate identical units, unreadable item pause/retry, manual unknown barcode, `VERIFYING` UI locks, page refresh recovery after lost `MATCH`, refresh after `OPEN` without reopening, and W5 recovery after losing the QR on `MISMATCH`.
 - **Verification (DoD):**
   - `cd frontend && npm run typecheck && npm run lint && npm test` all pass.
   - Full W5–W8 works cleanly across two desktop browser tabs with one Exit QR scan.
@@ -134,10 +138,11 @@ flowchart TD
      - **Golden E2E (`W5–W8`):** `Paid A×2, B×1` → `preview` once → `start` → `finish [A, B, C]` (`201 MISMATCH`, `C` = `UNEXPECTED`, `A` = `MISSING`) → `start` → `finish [B, A, A]` (`201 MATCH`) → reuse QR (`409 EXIT_ALREADY_CONFIRMED` with `confirmed_at`).
      - **Timing & Fault-Tolerance:**
        - Start before QR expiry, finish *after* QR expiry but before `finish_by` → succeeds.
-       - Finish after `finish_by` → `410 SCAN_DEADLINE_EXCEEDED`.
+       - A new finish at or after `finish_by`, including time spent waiting for the order lock, returns `410 SCAN_DEADLINE_EXCEEDED`.
        - Retry `finish` with same `Idempotency-Key` + same ordered list after expiry/prior `MATCH` → `200` with identical `attempt_id`.
        - Retry `finish` with same `Idempotency-Key` + altered barcodes → `409 IDEMPOTENCY_CONFLICT`.
-       - Concurrent `finish` goroutines on same order → exactly **1** `201 MATCH`, all others `409 EXIT_ALREADY_CONFIRMED`.
+       - Concurrent matching `finish` requests for one order with distinct keys and corresponding scan tokens → one `201 MATCH`, all others `409 EXIT_ALREADY_CONFIRMED`.
+       - Concurrent identical `finish` requests with the same key and token → one `201 MATCH`, all others `200` with the same `attempt_id`.
      - **Security & Gates:**
        - Tampered/malformed QR & unpaid order → `422` (`INVALID_EXIT_QR` / `ORDER_NOT_PAID`).
        - Wrong `store_id` → `403 STORE_MISMATCH`.
