@@ -36,6 +36,9 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("DATABASE_URL is required for PostgreSQL integration tests in CI")
+		}
 		t.Skip("DATABASE_URL not set; skipping PostgreSQL integration tests")
 	}
 
@@ -52,7 +55,7 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	t.Cleanup(pool.Close)
 
 	if err := pool.Ping(ctx); err != nil {
-		t.Skipf("PostgreSQL not reachable (%v); skipping integration tests", err)
+		t.Fatalf("PostgreSQL not reachable: %v", err)
 	}
 
 	var migrated bool
@@ -62,8 +65,11 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 			WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'idempotency_key'
 		)
 	`).Scan(&migrated)
-	if err != nil || !migrated {
-		t.Skip("PostgreSQL schema not migrated (missing orders.idempotency_key); skipping integration tests")
+	if err != nil {
+		t.Fatalf("failed to check PostgreSQL schema: %v", err)
+	}
+	if !migrated {
+		t.Fatal("PostgreSQL schema not migrated (missing orders.idempotency_key)")
 	}
 
 	return pool
