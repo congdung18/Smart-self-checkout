@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -88,6 +89,7 @@ type testEnv struct {
 	orderSvc    *service.OrderService
 	router      http.Handler
 	hmacSecret  string
+	exitSecret  string
 
 	mu       sync.Mutex
 	products []string
@@ -95,10 +97,14 @@ type testEnv struct {
 	orders   []string
 }
 
-func newTestEnv(t *testing.T, pool *pgxpool.Pool) *testEnv {
+func newTestEnv(t *testing.T, pool *pgxpool.Pool, opts ...service.OrderServiceOption) *testEnv {
 	t.Helper()
-	hmacSecret := "integration-test-hmac-secret-32-chars"
-	exitSecret := "integration-test-exit-secret-32-chars"
+	secrets := make([]byte, 2*sha256.Size)
+	if _, err := rand.Read(secrets); err != nil {
+		t.Fatal(err)
+	}
+	hmacSecret := hex.EncodeToString(secrets[:sha256.Size])
+	exitSecret := hex.EncodeToString(secrets[sha256.Size:])
 
 	txMgr := postgres.NewTxManager(pool)
 	pRepo := postgres.NewProductRepository(pool)
@@ -109,10 +115,10 @@ func newTestEnv(t *testing.T, pool *pgxpool.Pool) *testEnv {
 
 	cartSvc := service.NewCartService(cRepo, pRepo, service.WithCartTxManager(txMgr))
 	paySvc := service.NewPaymentService(oRepo, pRepo, payRepo, txMgr, hmacSecret, service.WithExitQRSecret(exitSecret))
+	opts = append(opts, service.WithPaymentRepo(payRepo), service.WithPaymentFulfiller(paySvc))
 	orderSvc := service.NewOrderService(
 		oRepo, cRepo, pRepo, vq, txMgr, exitSecret,
-		service.WithPaymentRepo(payRepo),
-		service.WithPaymentFulfiller(paySvc),
+		opts...,
 	)
 
 	router := handler.NewRouter(
@@ -134,6 +140,7 @@ func newTestEnv(t *testing.T, pool *pgxpool.Pool) *testEnv {
 		orderSvc:    orderSvc,
 		router:      router,
 		hmacSecret:  hmacSecret,
+		exitSecret:  exitSecret,
 	}
 
 	t.Cleanup(func() {

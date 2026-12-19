@@ -2,6 +2,8 @@ package domain
 
 import "context"
 
+const MaxBarcodeChars = 64
+
 type Product struct {
 	Barcode  string `json:"barcode"`
 	Name     string `json:"name"`

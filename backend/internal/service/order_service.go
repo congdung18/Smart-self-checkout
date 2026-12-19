@@ -43,16 +43,26 @@ func WithOrderIDPrefix(prefix string) OrderServiceOption {
 }
 
 type OrderService struct {
-	orderRepo        domain.OrderRepository
-	cartRepo         domain.CartRepository
-	productRepo      domain.ProductRepository
-	vietqr           VietQRAdapter
-	txManager        domain.TxManager
-	hmacSecret       string
-	ttl              time.Duration
-	orderIDPrefix    string
-	paymentRepo      domain.PaymentRepository
-	paymentFulfiller PaymentFulfiller
+	checkoutItemLimit int
+	checkoutStoreID   string
+	orderRepo         domain.OrderRepository
+	cartRepo          domain.CartRepository
+	productRepo       domain.ProductRepository
+	vietqr            VietQRAdapter
+	txManager         domain.TxManager
+	hmacSecret        string
+	ttl               time.Duration
+	orderIDPrefix     string
+	paymentRepo       domain.PaymentRepository
+	paymentFulfiller  PaymentFulfiller
+}
+
+// WithExitCheckout restricts new orders to the store and capacity of the enabled simulator.
+func WithExitCheckout(storeID string, limit int) OrderServiceOption {
+	return func(s *OrderService) {
+		s.checkoutStoreID = storeID
+		s.checkoutItemLimit = limit
+	}
 }
 
 // WithPaymentRepo tùy biến repository quản lý giao dịch thanh toán
@@ -150,6 +160,9 @@ func (s *OrderService) Checkout(ctx context.Context, cartID, idempotencyKey stri
 			}
 		}
 
+		if s.checkoutStoreID != "" && summary.StoreID != s.checkoutStoreID {
+			return domain.ErrExitStore
+		}
 		if summary.Status == domain.CartStatusCheckedOut {
 			return domain.ErrCartCheckedOut
 		}
@@ -159,9 +172,16 @@ func (s *OrderService) Checkout(ctx context.Context, cartID, idempotencyKey stri
 		if len(summary.Items) == 0 {
 			return domain.ErrCartEmpty
 		}
+		remaining := s.checkoutItemLimit
 		for _, it := range summary.Items {
 			if !it.IsActive {
 				return domain.ErrProductInactive
+			}
+			if s.checkoutItemLimit > 0 {
+				if it.Quantity > remaining {
+					return domain.ErrCartItemLimit
+				}
+				remaining -= it.Quantity
 			}
 		}
 

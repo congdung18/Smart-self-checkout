@@ -11,6 +11,7 @@ import (
 )
 
 func TestConfig_Defaults(t *testing.T) {
+	t.Setenv("ENABLE_EXIT_SIMULATOR", "")
 	// Skip auto-loading .env from disk so we test clean defaults
 	t.Setenv("SKIP_DOTENV", "1")
 	t.Setenv("PORT", "")

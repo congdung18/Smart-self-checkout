@@ -9,8 +9,11 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"smart-self-checkout/internal/config"
 	"smart-self-checkout/internal/domain"
 )
+
+const MaxJSONPayloadBytes = config.MaxJSONPayloadBytes
 
 type ErrorResponse struct {
 	Error string `json:"error"`
@@ -69,12 +72,15 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool
 
 func MapDomainError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, domain.ErrExitStore):
+		RespondError(w, http.StatusForbidden, domain.ErrExitStore.Error())
 	case errors.Is(err, domain.ErrNotFound),
 		errors.Is(err, domain.ErrCartNotFound),
 		errors.Is(err, domain.ErrProductNotFound),
 		errors.Is(err, domain.ErrOrderNotFound):
 		RespondError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, domain.ErrCartEmpty),
+		errors.Is(err, domain.ErrCartItemLimit),
 		errors.Is(err, domain.ErrProductInactive),
 		errors.Is(err, domain.ErrCartAbandoned),
 		errors.Is(err, domain.ErrCartCheckedOut),

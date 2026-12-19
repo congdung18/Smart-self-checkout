@@ -4,12 +4,23 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+	"smart-self-checkout/internal/config"
 )
 
 type RouterOption func(*routerConfig)
 
 type routerConfig struct {
 	corsAllowedOrigins string
+	demoPayment        bool
+	exit               *ExitHandler
+}
+
+func WithDemoPayment() RouterOption {
+	return func(rc *routerConfig) { rc.demoPayment = true }
+}
+
+func WithExitSimulator(h *ExitHandler) RouterOption {
+	return func(rc *routerConfig) { rc.exit = h }
 }
 
 func WithAllowedOrigins(origins string) RouterOption {
@@ -42,7 +53,7 @@ func NewRouter(
 	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
 		RespondJSON(w, http.StatusOK, map[string]string{
 			"status": "UP",
-			"phase":  "Phase 1: Smart Shopping",
+			"phase":  config.ApplicationPhase,
 		})
 	})
 
@@ -58,7 +69,14 @@ func NewRouter(
 		api.Post("/orders/checkout", orderHandler.Checkout)
 		api.Get("/orders/{id}/status", orderHandler.GetStatus)
 		api.Post("/orders/{id}/cancel", orderHandler.CancelOrder)
-		api.Post("/orders/{id}/pay", orderHandler.Pay) // Demo bypass
+		if cfg.demoPayment {
+			api.Post("/orders/{id}/pay", orderHandler.Pay)
+		}
+		if cfg.exit != nil {
+			api.Get("/exit-simulator/products", cfg.exit.Products)
+			api.Post("/exit-simulator/preview", cfg.exit.Preview)
+			api.Post("/exit-simulator/verify", cfg.exit.Verify)
+		}
 
 		// Payment Webhook
 		api.Post("/webhooks/payment", webhookHandler.HandlePaymentWebhook)

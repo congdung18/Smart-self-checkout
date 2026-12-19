@@ -22,7 +22,7 @@ func main() {
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("Configuration validation failed: %v", err)
 	}
-	log.Printf("Starting Smart Self-Checkout Backend (Phase 1: Smart Shopping) [Env: %s]...", cfg.Env)
+	log.Printf("Starting Smart Self-Checkout Backend (%s) [Env: %s]...", config.ApplicationPhase, cfg.Env)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -77,6 +77,14 @@ func main() {
 		cfg.WebhookHMACSecret,
 		service.WithExitQRSecret(cfg.ExitQRSigningSecret),
 	)
+	orderOpts := []service.OrderServiceOption{
+		service.WithOrderTTL(cfg.OrderTTL),
+		service.WithPaymentRepo(paymentRepo),
+		service.WithPaymentFulfiller(paymentService),
+	}
+	if cfg.EnableExitSimulator {
+		orderOpts = append(orderOpts, service.WithExitCheckout(cfg.DefaultStoreID, cfg.ExitMaxScanItems))
+	}
 	orderService := service.NewOrderService(
 		orderRepo,
 		cartRepo,
@@ -84,9 +92,7 @@ func main() {
 		vietqrAdapter,
 		txManager,
 		cfg.ExitQRSigningSecret,
-		service.WithOrderTTL(cfg.OrderTTL),
-		service.WithPaymentRepo(paymentRepo),
-		service.WithPaymentFulfiller(paymentService),
+		orderOpts...,
 	)
 
 	// 5. TTL Background Worker
@@ -102,12 +108,20 @@ func main() {
 	orderHandler := handler.NewOrderHandler(orderService)
 	webhookHandler := handler.NewWebhookHandler(paymentService)
 
-	router := handler.NewRouter(
-		cartHandler,
-		orderHandler,
-		webhookHandler,
-		handler.WithAllowedOrigins(cfg.CORSAllowedOrigins),
-	)
+	opts := []handler.RouterOption{handler.WithAllowedOrigins(cfg.CORSAllowedOrigins)}
+	if cfg.EnableDemoPayment {
+		opts = append(opts, handler.WithDemoPayment())
+	}
+	if cfg.EnableExitSimulator {
+		exitService := service.NewExitService(postgres.NewExitRepository(pool), txManager,
+			service.ExitServiceConfig{
+				StoreID: cfg.DefaultStoreID, SigningSecret: cfg.ExitQRSigningSecret,
+				QRTTL: cfg.ExitQRTTL, ScanMaxDuration: cfg.ExitScanMaxDuration,
+				MaxScanItems: cfg.ExitMaxScanItems, TxTimeout: cfg.ExitTxTimeout,
+			})
+		opts = append(opts, handler.WithExitSimulator(handler.NewExitHandler(exitService)))
+	}
+	router := handler.NewRouter(cartHandler, orderHandler, webhookHandler, opts...)
 
 	server := &http.Server{
 		Addr:         ":" + cfg.Port,

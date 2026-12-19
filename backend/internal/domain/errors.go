@@ -9,6 +9,7 @@ var (
 	ErrNotFound               = errors.New("record not found")
 	ErrCartNotFound           = errors.New("cart not found")
 	ErrCartEmpty              = errors.New("cart is empty")
+	ErrCartItemLimit          = errors.New("CART_ITEM_LIMIT_EXCEEDED")
 	ErrCartAbandoned          = errors.New("cart has been abandoned")
 	ErrCartCheckedOut         = errors.New("cart already checked out")
 	ErrProductNotFound        = errors.New("product not found")
