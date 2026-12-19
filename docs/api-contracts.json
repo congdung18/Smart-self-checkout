@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "project": "Smart Self-Checkout",
-  "phase": "Phase 1: Smart Shopping",
+  "phase": "Phase 1: Smart Shopping + Phase 2: Exit Conveyor Simulator",
   "base_path": "/api/v1",
   "endpoints": [
     {
@@ -163,7 +163,7 @@
       "name": "Tạo đơn hàng thanh toán VietQR",
       "method": "POST",
       "path": "/api/v1/orders/checkout",
-      "description": "Tạo order PENDING thời hạn 5 phút, trả về ảnh VietQR và link deep-link. Không khóa tồn kho.",
+      "description": "Tạo order PENDING, trả về ảnh VietQR và link deep-link. Không khóa tồn kho. Khi bật mô phỏng cửa ra, đơn mới phải thuộc cửa hàng cấu hình và có tổng số món không vượt EXIT_MAX_SCAN_ITEMS.",
       "request": {
         "headers": {
           "Content-Type": "application/json",
@@ -188,10 +188,14 @@
           }
         },
         "400": {
-          "description": "Giỏ hàng rỗng",
+          "description": "Giỏ hàng rỗng hoặc tổng số món của đơn mới vượt EXIT_MAX_SCAN_ITEMS khi bật mô phỏng cửa ra. Nếu vượt, trả CART_ITEM_LIMIT_EXCEEDED, giữ giỏ để khách giảm số lượng rồi thử lại.",
           "body": {
             "error": "cart is empty"
           }
+        },
+        "403": {
+          "description": "Giỏ thuộc cửa hàng khác với máy quét. Giữ giỏ, không tạo đơn và không dùng khóa idempotency.",
+          "body": { "error": "STORE_MISMATCH" }
         }
       }
     },
@@ -256,7 +260,7 @@
       "name": "Bypass thanh toán giả lập (Demo)",
       "method": "POST",
       "path": "/api/v1/orders/{id}/pay",
-      "description": "Bypass dùng cho buổi báo cáo demo không cần dùng app ngân hàng thật",
+      "description": "Chỉ đăng ký khi ENV=development và ENABLE_DEMO_PAYMENT=true. Trả 404 khi tắt.",
       "request": {
         "params": {
           "id": "ORD-20261128-a1b2c3d4"
@@ -313,6 +317,85 @@
           }
         }
       }
+    },
+    {
+      "name": "Danh mục mô phỏng băng chuyền",
+      "method": "GET",
+      "path": "/api/v1/exit-simulator/products",
+      "description": "Trả các sản phẩm đang hoạt động theo barcode tăng dần, độc lập với hóa đơn.",
+      "request": {},
+      "responses": {
+        "200": { "body": { "items": [{ "barcode": "string", "name": "string" }] } }
+      }
+    },
+    {
+      "name": "Kiểm tra Exit QR của Phase 1",
+      "method": "POST",
+      "path": "/api/v1/exit-simulator/preview",
+      "description": "Chỉ đọc, không trả danh sách hàng đã mua và không đánh dấu QR đã dùng.",
+      "request": {
+        "headers": { "Content-Type": "application/json" },
+        "body": { "exit_qr_payload": "<receipt.exit_qr_payload>" }
+      },
+      "responses": {
+        "200": { "body": { "order_id": "string", "exit_expires_at": "RFC3339 UTC" } }
+      }
+    },
+    {
+      "name": "Khởi động và hoàn tất một lượt quét",
+      "method": "POST",
+      "path": "/api/v1/exit-simulator/verify",
+      "description": "Mỗi lượt dùng một UUID v4 mới, giữ nguyên cho start và finish. Nếu start timeout, bắt đầu lại với khóa mới. Nếu finish timeout, gửi lại đúng khóa, token và thứ tự barcode.",
+      "request": {
+        "headers": { "Content-Type": "application/json", "Idempotency-Key": "<UUID v4>" },
+        "bodyByAction": {
+          "start": { "action": "start", "exit_qr_payload": "<receipt.exit_qr_payload>" },
+          "finish": { "action": "finish", "scan_token": "<scan_token>", "scanned_barcodes": ["001", "001", "002"] }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "start trả thời hạn riêng của lượt. finish gửi lại trả nguyên kết quả 201 với cùng attempt_id, kể cả sau khi hết hạn.",
+          "start": { "scan_token": "string", "finish_by": "RFC3339 UTC" },
+          "finish": { "$ref": "#/exitSimulator/attempt" }
+        },
+        "201": {
+          "description": "finish ghi nhận một lượt mới. MISMATCH cho phép quét lại khi QR còn hạn. MATCH chỉ cho ra cửa một lần.",
+          "body": { "$ref": "#/exitSimulator/attempt" }
+        }
+      }
     }
-  ]
+  ],
+  "exitSimulator": {
+    "limits": "Mỗi lượt finish mới nhận từ 1 mã đến mức lớn hơn giữa EXIT_MAX_SCAN_ITEMS (mặc định 500) và tổng số món đã thanh toán trên đơn. Tính cả mã trùng, mỗi mã 1–64 ký tự sau khi trim. Vượt mức này trả 400 INVALID_REQUEST. Gửi lại đúng lượt đã lưu vẫn trả 200 khi giới hạn giảm. Đổi danh sách hoặc thứ tự với cùng khóa trả 409 IDEMPOTENCY_CONFLICT.",
+    "transaction": "EXIT_TX_TIMEOUT_SECONDS (mặc định 3 giây) giới hạn giao dịch finish, kể cả lúc chờ khóa. Khi nhận 503, gửi lại cùng Idempotency-Key, scan_token và danh sách mã theo đúng thứ tự.",
+    "enabled": "ENV=development và ENABLE_EXIT_SIMULATOR=true. Cả ba route trả 404 khi tắt. Khi bật, phải cấu hình EXIT_QR_SIGNING_SECRET và WEBHOOK_HMAC_SECRET (hoặc HMAC_SECRET) khác nhau và giữ ổn định giữa các lần khởi động.",
+    "payload": "HTTP body tối đa 1 MiB. EXIT_MAX_SCAN_ITEMS nhận từ 1 đến 1354 khi bật mô phỏng, tính theo JSON gọn với 64 ký tự Unicode mỗi mã và 4 KiB cho token cùng các trường còn lại.",
+    "timing": "Exit QR có hạn EXIT_QR_TTL_MINUTES tính từ paid_at. Lượt đã start hợp lệ được finish trước finish_by, kể cả khi QR vừa hết hạn. EXIT_SCAN_MAX_SECONDS phải dương.",
+    "attempt": {
+      "attempt_id": "UUID",
+      "order_id": "string",
+      "checked_at": "RFC3339 UTC",
+      "result": "MATCH | MISMATCH",
+      "comparison": [{
+        "barcode": "string",
+        "product_name": "string | null",
+        "expected": "integer",
+        "scanned": "integer",
+        "delta": "scanned - expected",
+        "status": "MATCH | MISSING | EXCESS | UNEXPECTED"
+      }]
+    },
+    "errors": {
+      "body": { "error": "string" },
+      "400": "INVALID_REQUEST",
+      "403": "STORE_MISMATCH",
+      "409": ["IDEMPOTENCY_CONFLICT", "EXIT_ALREADY_CONFIRMED"],
+      "410": ["EXIT_QR_EXPIRED", "SCAN_DEADLINE_EXCEEDED"],
+      "422": ["INVALID_EXIT_QR", "ORDER_NOT_PAID"],
+      "500": "INTERNAL_ERROR",
+      "503": "SERVICE_UNAVAILABLE",
+      "note": "Chỉ EXIT_ALREADY_CONFIRMED trả thêm confirmed_at (RFC3339 UTC)."
+    }
+  }
 }

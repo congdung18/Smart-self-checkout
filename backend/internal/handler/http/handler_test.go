@@ -327,7 +327,7 @@ func setupTestServer() (http.Handler, string) {
 	orderH := handler.NewOrderHandler(orderSvc)
 	webhookH := handler.NewWebhookHandler(paySvc)
 
-	return handler.NewRouter(cartH, orderH, webhookH), secret
+	return handler.NewRouter(cartH, orderH, webhookH, handler.WithDemoPayment()), secret
 }
 
 func doHTTPReq(router http.Handler, method, target, body string, hdrs ...string) *httptest.ResponseRecorder {

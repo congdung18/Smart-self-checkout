@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"smart-self-checkout/internal/domain"
 )
@@ -38,12 +40,30 @@ const (
 	defaultHTTPIdleTimeout = 60 * time.Second
 	defaultShutdownTimeout = 5 * time.Second
 
-	ephemeralSecretBytes = 32
+	ephemeralSecretBytes       = 32
+	defaultExitQRTTL           = 30 * time.Minute
+	defaultExitScanMaxDuration = 120 * time.Second
+	defaultExitMaxScanItems    = 500
+	defaultExitTxTimeout       = 3 * time.Second
+	ApplicationPhase           = "Phase 2: Exit Conveyor Simulator"
+
+	MaxJSONPayloadBytes = 1 << 20
+	// Reserve 4 KiB for the signed token and JSON fields. Each barcode can
+	// use two escaped UTF-16 code units per rune, plus quotes and a comma.
+	finishEnvelopeBytes    = 4 << 10
+	maxEncodedBarcodeBytes = domain.MaxBarcodeChars*len(`\uD800\uDC00`) + len(`"",`)
+	MaxExitScanItems       = (MaxJSONPayloadBytes - finishEnvelopeBytes) / maxEncodedBarcodeBytes
 )
 
 type Config struct {
 	// Environment
-	Env string
+	Env                 string
+	EnableDemoPayment   bool
+	EnableExitSimulator bool
+	ExitQRTTL           time.Duration
+	ExitScanMaxDuration time.Duration
+	ExitMaxScanItems    int
+	ExitTxTimeout       time.Duration
 
 	// Server & Network
 	Port               string
@@ -202,14 +222,15 @@ func Load() *Config {
 
 	dbURL := buildDatabaseURL()
 
+	simulator := env == envDevelopment && os.Getenv("ENABLE_EXIT_SIMULATOR") == "true"
 	webhookSecret := getEnvFirst("WEBHOOK_HMAC_SECRET", "HMAC_SECRET")
-	if webhookSecret == "" && !strict && env == envDevelopment {
+	if webhookSecret == "" && !simulator && !strict && env == envDevelopment {
 		log.Println("WARNING: Neither WEBHOOK_HMAC_SECRET nor HMAC_SECRET set; generating ephemeral dev secret for this session")
 		webhookSecret = generateEphemeralSecret()
 	}
 
-	exitQRSecret := getEnvFirst("EXIT_QR_SIGNING_SECRET", "WEBHOOK_HMAC_SECRET", "HMAC_SECRET")
-	if exitQRSecret == "" && !strict && env == envDevelopment {
+	exitQRSecret := getEnvFirst("EXIT_QR_SIGNING_SECRET")
+	if exitQRSecret == "" && !simulator {
 		exitQRSecret = webhookSecret
 	}
 
@@ -228,10 +249,16 @@ func Load() *Config {
 		DBMaxConnLifetime: getEnvDuration("DB_MAX_CONN_LIFETIME", defaultDBMaxConnLife),
 		DBMaxConnIdleTime: getEnvDuration("DB_MAX_CONN_IDLE_TIME", defaultDBMaxConnIdle),
 
-		OrderTTL:          getOrderTTL(),
-		TTLSweepInterval:  getEnvDuration("TTL_SWEEP_INTERVAL", domain.DefaultTTLSweepInterval),
-		TTLSweepBatchSize: getEnvInt("TTL_SWEEP_BATCH_SIZE", domain.DefaultTTLSweepBatchSize),
-		DefaultStoreID:    storeID,
+		EnableDemoPayment:   env == envDevelopment && os.Getenv("ENABLE_DEMO_PAYMENT") == "true",
+		EnableExitSimulator: simulator,
+		ExitQRTTL:           exitDuration("EXIT_QR_TTL_MINUTES", time.Minute, defaultExitQRTTL),
+		ExitScanMaxDuration: exitDuration("EXIT_SCAN_MAX_SECONDS", time.Second, defaultExitScanMaxDuration),
+		ExitMaxScanItems:    exitMaxScanItems(),
+		ExitTxTimeout:       exitDuration("EXIT_TX_TIMEOUT_SECONDS", time.Second, defaultExitTxTimeout),
+		OrderTTL:            getOrderTTL(),
+		TTLSweepInterval:    getEnvDuration("TTL_SWEEP_INTERVAL", domain.DefaultTTLSweepInterval),
+		TTLSweepBatchSize:   getEnvInt("TTL_SWEEP_BATCH_SIZE", domain.DefaultTTLSweepBatchSize),
+		DefaultStoreID:      storeID,
 
 		HMACSecret:          webhookSecret,
 		WebhookHMACSecret:   webhookSecret,
@@ -241,6 +268,30 @@ func Load() *Config {
 		VietQRAccountNo:     getEnvFirst("VIETQR_ACCOUNT_NO"),
 		VietQRAccountName:   getEnvFirst("VIETQR_ACCOUNT_NAME"),
 	}
+}
+
+func exitMaxScanItems() int {
+	raw := strings.TrimSpace(os.Getenv("EXIT_MAX_SCAN_ITEMS"))
+	if raw == "" {
+		return defaultExitMaxScanItems
+	}
+	n, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil {
+		return 0
+	}
+	return int(n)
+}
+
+func exitDuration(key string, unit, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 || n > int64(time.Duration(1<<63-1)/unit) {
+		return 0
+	}
+	return time.Duration(n) * unit
 }
 
 func isStrictEnv(env string) bool {
@@ -261,6 +312,23 @@ func (c *Config) Validate() error {
 	}
 	if c.OrderTTL <= 0 {
 		return errors.New("ORDER_TTL must be positive")
+	}
+	if c.ExitQRTTL <= 0 || c.ExitScanMaxDuration <= 0 || c.ExitTxTimeout <= 0 || c.ExitMaxScanItems <= 0 {
+		return errors.New("EXIT_QR_TTL_MINUTES, EXIT_SCAN_MAX_SECONDS, EXIT_TX_TIMEOUT_SECONDS and EXIT_MAX_SCAN_ITEMS must be positive integers")
+	}
+	if c.EnableExitSimulator {
+		if c.WebhookHMACSecret == "" || c.ExitQRSigningSecret == "" {
+			return errors.New("exit simulator requires WEBHOOK_HMAC_SECRET (or HMAC_SECRET) and EXIT_QR_SIGNING_SECRET")
+		}
+		if c.WebhookHMACSecret == c.ExitQRSigningSecret {
+			return errors.New("EXIT_QR_SIGNING_SECRET must differ from the webhook signing secret")
+		}
+		if c.ExitMaxScanItems > MaxExitScanItems {
+			return fmt.Errorf("EXIT_MAX_SCAN_ITEMS must not exceed %d for the JSON payload limit", MaxExitScanItems)
+		}
+		if c.DefaultStoreID == "" || utf8.RuneCountInString(c.DefaultStoreID) > domain.DefaultMaxStoreIDLen {
+			return domain.ErrInvalidStoreID
+		}
 	}
 	if c.TTLSweepInterval <= 0 {
 		return errors.New("TTL_SWEEP_INTERVAL must be positive")

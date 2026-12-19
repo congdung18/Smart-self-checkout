@@ -7,8 +7,6 @@ import (
 	"smart-self-checkout/internal/domain"
 )
 
-const MaxJSONPayloadBytes = 1 << 20 // 1 MB
-
 type CartHandler struct {
 	cartService CartService
 }
