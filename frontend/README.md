@@ -29,3 +29,14 @@ Trên iPhone, đăng nhập cùng tài khoản Expo trong Expo Go và Expo CLI. 
 Chạy `npm run typecheck`, `npm run lint` và `npm test` trước khi gửi PR. Chạy bộ QA live theo workflow với database riêng vì bộ test xóa dữ liệu giỏ và đơn trong database đích.
 
 Để chạy luồng Maestro, mở giỏ hàng trong bản phát triển có bật mô phỏng và kết nối API demo, rồi chạy `maestro test -e APP_ID="$APP_ID" -e PRODUCT_BARCODE="$PRODUCT_BARCODE" .maestro/checkout.yaml` với mã ứng dụng đang mở và một mã vạch có trong danh mục. Luồng này dùng ô nhập mã để kiểm tra giao diện độc lập với camera.
+
+## Kiểm tra tại cổng ra trên Expo Web
+
+Chỉ bật simulator trong môi trường phát triển. Áp dụng migration 004, đặt `ENABLE_EXIT_SIMULATOR=true` và `EXPO_PUBLIC_ENABLE_EXIT_SIMULATOR=true` trong `.env` ở gốc repo. Nếu muốn mô phỏng thanh toán, bật riêng cả `ENABLE_DEMO_PAYMENT=true` và `EXPO_PUBLIC_DEMO_PAYMENT=true`. Khởi động lại Go API và Expo Web. Dùng localhost hoặc HTTPS để trình duyệt cho phép sao chép.
+
+1. Ở tab mua hàng, thêm hai lon Coca-Cola (`89345601`) và một chai Aquafina (`89345602`). Thanh toán rồi chọn **Sao chép Exit QR**.
+2. Mở `/exit-simulator` trong tab thứ hai, dán mã và xác thực. Đặt một lon Coca-Cola, một chai Aquafina và một gói Oishi (`89345603`) lên băng chuyền. Chọn **Mô phỏng lỗi đọc** ở món thứ hai rồi bắt đầu.
+3. Khi băng chuyền dừng, chọn **Đặt lại và quét tiếp**. Cổng phải đóng vì thiếu một lon Coca-Cola và có thêm một gói Oishi.
+4. Chọn **Quét lại hàng hóa**. Đặt lại toàn bộ hàng theo thứ tự Aquafina, Coca-Cola, Coca-Cola rồi chạy. Cổng mở một lần. Tải lại trang chỉ hiện xác nhận. Chọn **Khách tiếp theo** và thử lại mã cũ để kiểm tra thông báo đơn đã qua cổng.
+
+Tab kiểm tra chỉ giữ mã ra cổng trong bộ nhớ. Khi chưa nhận được kết quả, tải lại đúng tab để gửi lại lượt quét đã lưu. Nếu kết quả sau khi tải lại là sai lệch, dán lại mã của cùng hóa đơn để quét lại.

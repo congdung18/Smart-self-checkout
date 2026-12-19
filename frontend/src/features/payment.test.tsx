@@ -88,3 +88,25 @@ test('hides VietQR at zero and keeps checking until the backend confirms payment
     jest.useRealTimers();
   }
 });
+
+test('receipt copy is gated independently of demo payment', async () => {
+  const enabled = config.exitSimulator;
+  const receipt = () => (
+    <Payment
+      order={{ order_id: 'order' }}
+      payment={{ status: 'PAID', receipt: { exit_qr_payload: 'receipt' } }}
+      busy={false}
+    />
+  );
+  try {
+    config.exitSimulator = false;
+    const screen = await render(receipt());
+    expect(screen.queryByText('Sao chép Exit QR')).toBeNull();
+    config.exitSimulator = true;
+    await screen.rerender(receipt());
+    expect(screen.getByText('Sao chép Exit QR')).toBeTruthy();
+    await screen.unmount();
+  } finally {
+    config.exitSimulator = enabled;
+  }
+});

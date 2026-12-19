@@ -1,7 +1,14 @@
+import { Platform } from 'react-native';
 import Constants from 'expo-constants';
 
 const checkout = Constants.expoConfig?.extra?.checkout as
-  | { api?: string; store?: string; bankSchemes?: string; demo: boolean }
+  | {
+      api?: string;
+      store?: string;
+      bankSchemes?: string;
+      demo: boolean;
+      exitSimulator?: boolean;
+    }
   | undefined;
 
 export const config = {
@@ -12,6 +19,8 @@ export const config = {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
+  exitSimulator:
+    __DEV__ && Platform.OS === 'web' && checkout?.exitSimulator === true,
   demo: checkout?.demo === true,
   pollMs: 2000,
   scanMs: 500,
@@ -117,6 +126,7 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     public detail?: string,
+    public confirmedAt?: string,
   ) {
     super(detail || 'Máy chủ trả về lỗi (' + status + ').');
   }
@@ -146,6 +156,7 @@ export async function request(
       throw new ApiError(
         response.status,
         typeof body?.error === 'string' ? body.error : undefined,
+        typeof body?.confirmed_at === 'string' ? body.confirmed_at : undefined,
       );
     }
     return response.status === 204 ? null : await response.json();
