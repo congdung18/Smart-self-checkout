@@ -58,12 +58,12 @@ The `main` branch is protected by repository rulesets (`Protect main branch (Tea
    ```
 
 3. **Run the Go API**:
-   Set `DATABASE_URL`, `VIETQR_BANK_ID`, `VIETQR_ACCOUNT_NO`, `VIETQR_ACCOUNT_NAME` and the signing secrets in the root `.env`, then run:
+   Set `DATABASE_URL`, `VIETQR_BANK_ID`, `VIETQR_ACCOUNT_NO`, `VIETQR_ACCOUNT_NAME`, and distinct signing secrets (`WEBHOOK_HMAC_SECRET` and `EXIT_QR_SIGNING_SECRET`) in the root `.env`. For local demo/testing, set `ENABLE_DEMO_PAYMENT=true` and `ENABLE_EXIT_SIMULATOR=true` (both default to `false` and return `404` when off; Phase 2 also supports `EXIT_QR_TTL_MINUTES`, `EXIT_SCAN_MAX_SECONDS`, `EXIT_TX_TIMEOUT_SECONDS`, and `EXIT_MAX_SCAN_ITEMS`). Then run:
    ```bash
    go -C backend run ./cmd/api
    ```
 
-   For an existing PostgreSQL volume, apply any missing SQL files in `infra/migrations/` in order. Docker runs the initialization scripts when creating a new volume.
+   For an existing PostgreSQL volume, apply any missing SQL files in `infra/migrations/` (`001`–`004`) in order. Docker runs initialization scripts only when creating a new volume.
 
 4. **Expose Local Go API for Real-Phone Testing (Expo Go)**:
    ```bash
