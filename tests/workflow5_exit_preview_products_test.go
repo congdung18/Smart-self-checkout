@@ -236,7 +236,11 @@ func TestW5_07_FeatureFlagGatesReturn404WhenDisabled(t *testing.T) {
 	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("TEST_DISABLED_API_URL")), "/")
+	isLive := baseURL != ""
 	if baseURL == "" {
+		if os.Getenv("QA_REQUIRE_LIVE") == "1" {
+			t.Fatalf("QA_REQUIRE_LIVE=1 requires TEST_DISABLED_API_URL")
+		}
 		opts := defaultStubOptions()
 		opts.EnableExitSimulator = false
 		opts.EnableDemoPayment = false
@@ -248,17 +252,36 @@ func TestW5_07_FeatureFlagGatesReturn404WhenDisabled(t *testing.T) {
 	env := &TestEnv{
 		BaseURL: baseURL,
 		Client:  &http.Client{Timeout: 10 * time.Second},
+		IsLive:  isLive,
 	}
+	if isLive {
+		if dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL")); dbURL != "" {
+			env.DB = connectAndResetDB(t, dbURL)
+		}
+	}
+
+	// Create a real PENDING order so 404 on /pay proves the demo route is disabled (not missing order).
+	cart := env.createCartForStore(t, configuredStoreID())
+	env.addItem(t, cart.CartID, "89345601", 1)
+	coResp, coRaw, order := env.checkout(t, cart.CartID, newUUIDv4(t))
+	require.Equal(t, http.StatusCreated, coResp.StatusCode, "checkout body: %s", string(coRaw))
+	defer coResp.Body.Close()
+
+	stResp, stRaw, stOut := env.getOrderStatus(t, order.OrderID)
+	require.Equal(t, http.StatusOK, stResp.StatusCode, "status body: %s", string(stRaw))
+	require.Equal(t, "PENDING", stOut.Status)
+	defer stResp.Body.Close()
 
 	r1, b1, _ := env.exitProducts(t)
 	assert.Equal(t, http.StatusNotFound, r1.StatusCode, "GET /exit-simulator/products: %s", string(b1))
 
-	r2, b2, _ := env.exitPreview(t, "EXIT|ORD-1|2026-12-18T00:00:00Z|0123456789abcdef")
+	r2, b2, _ := env.exitPreview(t, "EXIT|"+order.OrderID+"|2026-12-18T00:00:00Z|0123456789abcdef")
 	assert.Equal(t, http.StatusNotFound, r2.StatusCode, "POST /exit-simulator/preview: %s", string(b2))
 
-	r3, b3, _ := env.exitStart(t, "EXIT|ORD-1|2026-12-18T00:00:00Z|0123456789abcdef", newUUIDv4(t))
+	r3, b3, _ := env.exitStart(t, "EXIT|"+order.OrderID+"|2026-12-18T00:00:00Z|0123456789abcdef", newUUIDv4(t))
 	assert.Equal(t, http.StatusNotFound, r3.StatusCode, "POST /exit-simulator/verify: %s", string(b3))
 
-	r4, b4 := env.doJSON(t, http.MethodPost, "/orders/ORD-1/pay", SimulatePayRequest{Provider: "SIMULATED"}, nil)
-	assert.Equal(t, http.StatusNotFound, r4.StatusCode, "POST /orders/{id}/pay: %s", string(b4))
+	r4, b4 := env.doJSON(t, http.MethodPost, "/orders/"+order.OrderID+"/pay", SimulatePayRequest{Provider: "SIMULATED"}, nil)
+	assert.Equal(t, http.StatusNotFound, r4.StatusCode, "POST /orders/{id}/pay on real PENDING order: %s", string(b4))
+	defer r4.Body.Close()
 }

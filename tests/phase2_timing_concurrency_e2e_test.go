@@ -115,32 +115,37 @@ func TestP2_Timing_02_FinishAtOrAfterDeadlineReturns410(t *testing.T) {
 		t.Skipf("live server finish_by is %v away (set EXIT_SCAN_MAX_SECONDS<=5 to test live deadline expiry)", remaining)
 	}
 
-	if env.DB != nil && remaining > 100*time.Millisecond {
-		// Sleep until shortly before finish_by so the FOR UPDATE lock hold stays well under EXIT_TX_TIMEOUT_SECONDS.
-		if remaining > 250*time.Millisecond {
-			time.Sleep(remaining - 200*time.Millisecond)
+	if env.DB != nil {
+		// Sleep until ~500ms before finish_by so the FOR UPDATE lock hold stays well under EXIT_TX_TIMEOUT_SECONDS
+		// while giving enough margin to dispatch finish before finish_by.
+		if remaining > 600*time.Millisecond {
+			time.Sleep(remaining - 500*time.Millisecond)
 			remaining = time.Until(sOut.FinishBy)
 		}
-		if remaining > 0 {
-			// Hold FOR UPDATE lock across finish_by so finish blocks on the lock and hits post-lock clock_timestamp() >= finish_by.
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			tx, err := env.DB.Begin(ctx)
-			require.NoError(t, err)
-			var lockedID string
-			require.NoError(t, tx.QueryRow(ctx, `SELECT id FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&lockedID))
+		require.Greater(t, remaining, 50*time.Millisecond, "must acquire FOR UPDATE lock before finish_by")
 
-			go func() {
-				time.Sleep(remaining + 150*time.Millisecond)
-				_ = tx.Rollback(context.Background())
-			}()
-		} else {
-			time.Sleep(50 * time.Millisecond)
-		}
-	} else if remaining >= 0 {
-		time.Sleep(remaining + 50*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tx, err := env.DB.Begin(ctx)
+		require.NoError(t, err)
+		var lockedID string
+		require.NoError(t, tx.QueryRow(ctx, `SELECT id FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&lockedID))
+
+		go func() {
+			time.Sleep(remaining + 150*time.Millisecond)
+			_ = tx.Rollback(context.Background())
+		}()
+
+		require.True(t, time.Now().Before(sOut.FinishBy), "finish request must be dispatched before finish_by")
+		fResp, fRaw, _ := env.exitFinish(t, sOut.ScanToken, []string{"89345601"}, key)
+		require.False(t, time.Now().Before(sOut.FinishBy), "finish must wait on FOR UPDATE lock past finish_by")
+		assertExitError(t, fResp, fRaw, http.StatusGone, "SCAN_DEADLINE_EXCEEDED", false)
+		return
 	}
 
+	if remaining >= 0 {
+		time.Sleep(remaining + 50*time.Millisecond)
+	}
 	fResp, fRaw, _ := env.exitFinish(t, sOut.ScanToken, []string{"89345601"}, key)
 	assertExitError(t, fResp, fRaw, http.StatusGone, "SCAN_DEADLINE_EXCEEDED", false)
 }
