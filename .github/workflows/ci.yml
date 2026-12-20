@@ -160,7 +160,7 @@ jobs:
           ENABLE_DEMO_PAYMENT: "true"
           ENABLE_EXIT_SIMULATOR: "true"
           EXIT_QR_TTL_MINUTES: "30"
-          EXIT_SCAN_MAX_SECONDS: "3"
+          EXIT_SCAN_MAX_SECONDS: "2"
         run: |
           echo "WEBHOOK_HMAC_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
           echo "EXIT_QR_SIGNING_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"

@@ -116,18 +116,27 @@ func TestP2_Timing_02_FinishAtOrAfterDeadlineReturns410(t *testing.T) {
 	}
 
 	if env.DB != nil && remaining > 100*time.Millisecond {
-		// Hold FOR UPDATE lock across finish_by so finish blocks on the lock and hits post-lock clock_timestamp() >= finish_by.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		tx, err := env.DB.Begin(ctx)
-		require.NoError(t, err)
-		var lockedID string
-		require.NoError(t, tx.QueryRow(ctx, `SELECT id FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&lockedID))
+		// Sleep until shortly before finish_by so the FOR UPDATE lock hold stays well under EXIT_TX_TIMEOUT_SECONDS.
+		if remaining > 250*time.Millisecond {
+			time.Sleep(remaining - 200*time.Millisecond)
+			remaining = time.Until(sOut.FinishBy)
+		}
+		if remaining > 0 {
+			// Hold FOR UPDATE lock across finish_by so finish blocks on the lock and hits post-lock clock_timestamp() >= finish_by.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			tx, err := env.DB.Begin(ctx)
+			require.NoError(t, err)
+			var lockedID string
+			require.NoError(t, tx.QueryRow(ctx, `SELECT id FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&lockedID))
 
-		go func() {
-			time.Sleep(remaining + 150*time.Millisecond)
-			_ = tx.Rollback(context.Background())
-		}()
+			go func() {
+				time.Sleep(remaining + 150*time.Millisecond)
+				_ = tx.Rollback(context.Background())
+			}()
+		} else {
+			time.Sleep(50 * time.Millisecond)
+		}
 	} else if remaining >= 0 {
 		time.Sleep(remaining + 50*time.Millisecond)
 	}
