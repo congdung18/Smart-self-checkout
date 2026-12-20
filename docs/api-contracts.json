@@ -68,6 +68,10 @@
             "total_amount": 20000
           }
         },
+        "400": {
+          "description": "Không thể thêm sản phẩm có mã dạng Exit QR.",
+          "body": { "error": "barcode format reserved for exit QR" }
+        },
         "404": {
           "description": "Mã vạch không tồn tại trong hệ thống",
           "body": {
@@ -94,6 +98,9 @@
         }
       },
       "responses": {
+        "400": {
+          "description": "Thiếu quantity hoặc quantity là null. Với mã dạng Exit QR trong giỏ cũ, chỉ được xóa món bằng quantity = 0 hoặc DELETE."
+        },
         "200": {
           "description": "Cập nhật số lượng thành công",
           "body": {
@@ -188,7 +195,7 @@
           }
         },
         "400": {
-          "description": "Giỏ hàng rỗng hoặc tổng số món của đơn mới vượt EXIT_MAX_SCAN_ITEMS khi bật mô phỏng cửa ra. Nếu vượt, trả CART_ITEM_LIMIT_EXCEEDED, giữ giỏ để khách giảm số lượng rồi thử lại.",
+          "description": "Giỏ rỗng, tổng tiền vượt giới hạn, có mã dạng Exit QR hoặc vượt EXIT_MAX_SCAN_ITEMS khi bật mô phỏng cửa ra. Nếu gặp barcode format reserved for exit QR, xóa món có mã đó. Nếu gặp CART_ITEM_LIMIT_EXCEEDED, giảm số lượng rồi thử lại.",
           "body": {
             "error": "cart is empty"
           }
@@ -322,7 +329,7 @@
       "name": "Danh mục mô phỏng băng chuyền",
       "method": "GET",
       "path": "/api/v1/exit-simulator/products",
-      "description": "Trả các sản phẩm đang hoạt động theo barcode tăng dần, độc lập với hóa đơn.",
+      "description": "Trả các sản phẩm đang hoạt động theo barcode tăng dần, loại mã dạng Exit QR, độc lập với hóa đơn.",
       "request": {},
       "responses": {
         "200": { "body": { "items": [{ "barcode": "string", "name": "string" }] } }

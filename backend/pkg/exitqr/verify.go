@@ -12,17 +12,36 @@ import (
 
 var ErrInvalidToken = errors.New("invalid exit token")
 
-// VerifyExitToken accepts only the canonical Phase 1 UTC timestamp and signature.
-func VerifyExitToken(payload, secret string) (string, time.Time, error) {
+func parseExitPayload(payload string) (string, time.Time, error) {
 	parts := strings.SplitN(payload, "|", 5)
-	if secret == "" || len(parts) != 4 || parts[0] != TokenPrefix || parts[1] == "" || len(parts[3]) != SignatureTruncLen {
+	if len(parts) != 4 || parts[0] != TokenPrefix || parts[1] == "" || len(parts[3]) != SignatureTruncLen {
 		return "", time.Time{}, ErrInvalidToken
 	}
 	paid, err := time.Parse(time.RFC3339, parts[2])
-	if err != nil || !hmac.Equal([]byte(payload), []byte(GenerateExitToken(parts[1], paid, secret))) {
+	if err != nil {
 		return "", time.Time{}, ErrInvalidToken
 	}
 	return parts[1], paid, nil
+}
+
+// LooksLikeExitPayload identifies receipts for exclusion from barcode storage.
+// It does not authenticate them, including receipts signed by another store.
+func LooksLikeExitPayload(payload string) bool {
+	payload = strings.TrimSpace(payload)
+	if !strings.HasPrefix(payload, TokenPrefix+"|") {
+		return false
+	}
+	_, _, err := parseExitPayload(payload)
+	return err == nil
+}
+
+// VerifyExitToken accepts only the canonical Phase 1 UTC timestamp and signature.
+func VerifyExitToken(payload, secret string) (string, time.Time, error) {
+	id, paid, err := parseExitPayload(payload)
+	if secret == "" || err != nil || !hmac.Equal([]byte(payload), []byte(GenerateExitToken(id, paid, secret))) {
+		return "", time.Time{}, ErrInvalidToken
+	}
+	return id, paid, nil
 }
 
 type ScanClaims struct {
