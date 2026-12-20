@@ -115,7 +115,8 @@ func normalizeScans(scans []string) ([]string, error) {
 	normalized := make([]string, len(scans))
 	for i, raw := range scans {
 		code := strings.TrimSpace(raw)
-		if code == "" || strings.ContainsRune(code, 0) || !utf8.ValidString(code) || utf8.RuneCountInString(code) > domain.MaxBarcodeChars {
+		if code == "" || strings.ContainsRune(code, 0) || !utf8.ValidString(code) ||
+			utf8.RuneCountInString(code) > domain.MaxBarcodeChars || exitqr.LooksLikeExitPayload(code) {
 			return nil, domain.ErrExitRequest
 		}
 		normalized[i] = code

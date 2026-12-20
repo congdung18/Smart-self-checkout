@@ -82,7 +82,7 @@ func (r *CartRepository) getCartSummary(ctx context.Context, cartID string, forU
 
 	db := getDB(ctx, r.pool)
 	query := `
-		SELECT ci.cart_id, ci.barcode, p.name, p.price, ci.quantity, (p.price * ci.quantity) AS subtotal, COALESCE(p.image_url, ''), p.is_active
+		SELECT ci.cart_id, ci.barcode, p.name, p.price, ci.quantity, (p.price::bigint * ci.quantity) AS subtotal, COALESCE(p.image_url, ''), p.is_active
 		FROM cart_items ci
 		JOIN products p ON ci.barcode = p.barcode
 		WHERE ci.cart_id = $1

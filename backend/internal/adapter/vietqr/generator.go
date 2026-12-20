@@ -64,10 +64,17 @@ func NewGenerator(bankID, accountNo, accountName string, opts ...GeneratorOption
 	return g
 }
 
+func (g *Generator) Validate() error {
+	if strings.TrimSpace(g.bankID) == "" || strings.TrimSpace(g.accountNo) == "" {
+		return errors.New("VIETQR_BANK_ID and VIETQR_ACCOUNT_NO must be configured")
+	}
+	return nil
+}
+
 // Generate tạo VietQR image URL và banking deep link
 func (g *Generator) Generate(orderID string, amount int) (*domain.VietQRInfo, error) {
-	if g.bankID == "" || g.accountNo == "" {
-		return nil, errors.New("vietqr bank_id and account_no must be configured")
+	if err := g.Validate(); err != nil {
+		return nil, err
 	}
 	memo := url.QueryEscape(orderID)
 	accName := url.QueryEscape(g.accountName)

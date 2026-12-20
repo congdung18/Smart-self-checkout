@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -127,15 +128,14 @@ func (s *OrderService) Checkout(ctx context.Context, cartID, idempotencyKey stri
 	if idempotencyKey != "" {
 		existingOrder, err := s.orderRepo.GetByIdempotencyKey(ctx, idempotencyKey)
 		if err == nil {
-			return s.buildCheckoutReplayResult(existingOrder, cartID)
+			return s.buildCheckoutResult(existingOrder, cartID, true)
 		}
 		if !errors.Is(err, domain.ErrOrderNotFound) {
 			return nil, err
 		}
 	}
 
-	var resultOrder *domain.Order
-	var isReplay bool
+	var result *domain.CheckoutResult
 
 	err := s.txManager.ExecTx(ctx, func(txCtx context.Context) error {
 		// Khóa dòng cart bằng FOR UPDATE để tuần tự hóa các request checkout đồng thời
@@ -148,12 +148,8 @@ func (s *OrderService) Checkout(ctx context.Context, cartID, idempotencyKey stri
 		if idempotencyKey != "" {
 			existingOrder, err := s.orderRepo.GetByIdempotencyKey(txCtx, idempotencyKey)
 			if err == nil {
-				if existingOrder.CartID != cartID {
-					return domain.ErrIdempotencyKeyConflict
-				}
-				resultOrder = existingOrder
-				isReplay = true
-				return nil
+				result, err = s.buildCheckoutResult(existingOrder, cartID, true)
+				return err
 			}
 			if !errors.Is(err, domain.ErrOrderNotFound) {
 				return err
@@ -173,10 +169,16 @@ func (s *OrderService) Checkout(ctx context.Context, cartID, idempotencyKey stri
 			return domain.ErrCartEmpty
 		}
 		remaining := s.checkoutItemLimit
+		remainingAmount := math.MaxInt32
 		for _, it := range summary.Items {
 			if !it.IsActive {
 				return domain.ErrProductInactive
 			}
+			// Prices may have changed since the last cart edit.
+			if it.Subtotal > remainingAmount {
+				return domain.ErrCartOverflow
+			}
+			remainingAmount -= it.Subtotal
 			if s.checkoutItemLimit > 0 {
 				if it.Quantity > remaining {
 					return domain.ErrCartItemLimit
@@ -212,51 +214,38 @@ func (s *OrderService) Checkout(ctx context.Context, cartID, idempotencyKey stri
 			Items:          orderItems,
 		}
 
+		result, err = s.buildCheckoutResult(order, cartID, false)
+		if err != nil {
+			return err
+		}
 		if err := s.orderRepo.CreateOrder(txCtx, order, orderItems); err != nil {
 			return err
 		}
 		// Đánh dấu giỏ hàng CHECKED_OUT chỉ khi đang ACTIVE
-		if err := s.cartRepo.MarkCartCheckedOut(txCtx, cartID); err != nil {
-			return err
-		}
-
-		resultOrder = order
-		return nil
+		return s.cartRepo.MarkCartCheckedOut(txCtx, cartID)
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	qrInfo, err := s.vietqr.Generate(resultOrder.ID, resultOrder.TotalAmount)
-	if err != nil {
-		return nil, fmt.Errorf("generate vietqr error: %w", err)
-	}
-
-	return &domain.CheckoutResult{
-		OrderID:     resultOrder.ID,
-		Status:      resultOrder.Status,
-		TotalAmount: resultOrder.TotalAmount,
-		VietQR:      *qrInfo,
-		ExpiresAt:   resultOrder.ExpiresAt,
-		IsReplay:    isReplay,
-	}, nil
+	return result, nil
 }
 
-func (s *OrderService) buildCheckoutReplayResult(existingOrder *domain.Order, cartID string) (*domain.CheckoutResult, error) {
-	if existingOrder.CartID != cartID {
+func (s *OrderService) buildCheckoutResult(order *domain.Order, cartID string, replay bool) (*domain.CheckoutResult, error) {
+	if order.CartID != cartID {
 		return nil, domain.ErrIdempotencyKeyConflict
 	}
-	qrInfo, err := s.vietqr.Generate(existingOrder.ID, existingOrder.TotalAmount)
+	qrInfo, err := s.vietqr.Generate(order.ID, order.TotalAmount)
 	if err != nil {
 		return nil, fmt.Errorf("generate vietqr error: %w", err)
 	}
 	return &domain.CheckoutResult{
-		OrderID:     existingOrder.ID,
-		Status:      existingOrder.Status,
-		TotalAmount: existingOrder.TotalAmount,
+		OrderID:     order.ID,
+		Status:      order.Status,
+		TotalAmount: order.TotalAmount,
 		VietQR:      *qrInfo,
-		ExpiresAt:   existingOrder.ExpiresAt,
-		IsReplay:    true,
+		ExpiresAt:   order.ExpiresAt,
+		IsReplay:    replay,
 	}, nil
 }
 

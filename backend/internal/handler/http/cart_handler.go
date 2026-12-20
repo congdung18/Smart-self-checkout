@@ -25,7 +25,7 @@ type AddItemRequest struct {
 }
 
 type UpdateItemRequest struct {
-	Quantity int `json:"quantity"`
+	Quantity *int `json:"quantity"`
 }
 
 // POST /carts
@@ -85,7 +85,11 @@ func (h *CartHandler) UpdateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	summary, err := h.cartService.UpdateItemQuantity(r.Context(), cartID, barcode, req.Quantity)
+	if req.Quantity == nil {
+		RespondError(w, http.StatusBadRequest, "quantity is required")
+		return
+	}
+	summary, err := h.cartService.UpdateItemQuantity(r.Context(), cartID, barcode, *req.Quantity)
 	if err != nil {
 		MapDomainError(w, err)
 		return

@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"smart-self-checkout/internal/domain"
+	"smart-self-checkout/pkg/exitqr"
 )
 
 func TestExitComparison(t *testing.T) {
@@ -31,6 +32,9 @@ func TestNormalizeScans(t *testing.T) {
 	if err != nil || len(codes) != 3 || codes[0] != "001" || codes[1] != "001" {
 		t.Fatal("lost barcode or duplicate")
 	}
+	if _, err := normalizeScans([]string{"EXIT|SKU", "EXIT|A|B|C"}); err != nil {
+		t.Fatal("ordinary barcodes with separators should be compared")
+	}
 }
 
 func FuzzNormalizeExitScans(f *testing.F) {
@@ -41,7 +45,8 @@ func FuzzNormalizeExitScans(f *testing.F) {
 		batch := []string{raw, "001", raw}
 		want := strings.TrimSpace(raw)
 		got, err := normalizeScans(batch)
-		if want == "" || !utf8.ValidString(want) || strings.ContainsRune(want, 0) || len([]rune(want)) > domain.MaxBarcodeChars {
+		if want == "" || !utf8.ValidString(want) || strings.ContainsRune(want, 0) ||
+			len([]rune(want)) > domain.MaxBarcodeChars || exitqr.LooksLikeExitPayload(want) {
 			if err != domain.ErrExitRequest || got != nil {
 				t.Fatal("invalid barcode produced a partial batch")
 			}
