@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +97,64 @@ type WebhookPaymentRequest struct {
 
 type ErrorResponse struct {
 	Error string `json:"error"`
+}
+
+// Phase 2 DTOs matching docs/ssc-phase2.md Section 3.
+
+type ExitProductItem struct {
+	Barcode string `json:"barcode"`
+	Name    string `json:"name"`
+}
+
+type ExitProductsResponse struct {
+	Items []ExitProductItem `json:"items"`
+}
+
+type ExitPreviewRequest struct {
+	ExitQRPayload string `json:"exit_qr_payload"`
+}
+
+type ExitPreviewResponse struct {
+	OrderID       string    `json:"order_id"`
+	ExitExpiresAt time.Time `json:"exit_expires_at"`
+}
+
+type ExitVerifyStartRequest struct {
+	Action        string `json:"action"`
+	ExitQRPayload string `json:"exit_qr_payload"`
+}
+
+type ExitVerifyStartResponse struct {
+	ScanToken string    `json:"scan_token"`
+	FinishBy  time.Time `json:"finish_by"`
+}
+
+type ExitVerifyFinishRequest struct {
+	Action          string   `json:"action"`
+	ScanToken       string   `json:"scan_token"`
+	ScannedBarcodes []string `json:"scanned_barcodes"`
+}
+
+type ExitComparisonRow struct {
+	Barcode     string  `json:"barcode"`
+	ProductName *string `json:"product_name"`
+	Expected    int     `json:"expected"`
+	Scanned     int     `json:"scanned"`
+	Delta       int     `json:"delta"`
+	Status      string  `json:"status"`
+}
+
+type ExitVerifyFinishResponse struct {
+	AttemptID  string              `json:"attempt_id"`
+	OrderID    string              `json:"order_id"`
+	CheckedAt  time.Time           `json:"checked_at"`
+	Result     string              `json:"result"`
+	Comparison []ExitComparisonRow `json:"comparison"`
+}
+
+type ExitErrorResponse struct {
+	Error       string     `json:"error"`
+	ConfirmedAt *time.Time `json:"confirmed_at,omitempty"`
 }
 
 // TestEnv holds HTTP and optional PostgreSQL connections for black-box Phase 1 tests.
@@ -205,6 +264,16 @@ func resetDatabase(t *testing.T, pool *pgxpool.Pool) {
 	}()
 
 	_, err = tx.Exec(ctx, `
+		DO $$
+		BEGIN
+			IF to_regclass('public.exit_scan_attempts') IS NOT NULL THEN
+				TRUNCATE TABLE exit_scan_attempts;
+			END IF;
+		END $$;
+	`)
+	require.NoError(t, err, "truncate exit_scan_attempts if present")
+
+	_, err = tx.Exec(ctx, `
 		TRUNCATE TABLE payment_transactions, order_items, orders, cart_items, carts RESTART IDENTITY CASCADE
 	`)
 	require.NoError(t, err, "truncate transactional tables")
@@ -298,9 +367,21 @@ func (e *TestEnv) doRaw(method, path string, rawBody []byte, headers map[string]
 	return resp.StatusCode, respBytes, err
 }
 
+func configuredStoreID() string {
+	if s := strings.TrimSpace(os.Getenv("STORE_ID")); s != "" {
+		return s
+	}
+	return testStoreID
+}
+
 func (e *TestEnv) createCart(t *testing.T) CartResponse {
 	t.Helper()
-	resp, raw := e.doJSON(t, http.MethodPost, "/carts", CreateCartRequest{StoreID: testStoreID}, nil)
+	return e.createCartForStore(t, configuredStoreID())
+}
+
+func (e *TestEnv) createCartForStore(t *testing.T, storeID string) CartResponse {
+	t.Helper()
+	resp, raw := e.doJSON(t, http.MethodPost, "/carts", CreateCartRequest{StoreID: storeID}, nil)
 	require.Equal(t, http.StatusCreated, resp.StatusCode, "createCart body: %s", string(raw))
 
 	var out CartResponse
@@ -472,4 +553,178 @@ func randomHex(t *testing.T, numBytes int) string {
 func randomID(t *testing.T, prefix string) string {
 	t.Helper()
 	return prefix + "-" + randomHex(t, 6)
+}
+
+func newUUIDv4(t *testing.T) string {
+	t.Helper()
+	var b [16]byte
+	_, err := rand.Read(b[:])
+	require.NoError(t, err)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func signExitQR(t *testing.T, orderID string, paidAt time.Time) string {
+	t.Helper()
+	secret := exitQRSecret(t)
+	ts := paidAt.UTC().Format(time.RFC3339)
+	unsigned := "EXIT|" + orderID + "|" + ts
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(unsigned))
+	sig := hex.EncodeToString(mac.Sum(nil))[:16]
+	return unsigned + "|" + sig
+}
+
+func (e *TestEnv) createPaidOrderForExit(t *testing.T, storeID string, items map[string]int) (string, string) {
+	t.Helper()
+	cart := e.createCartForStore(t, storeID)
+
+	barcodes := make([]string, 0, len(items))
+	for bc := range items {
+		barcodes = append(barcodes, bc)
+	}
+	sort.Strings(barcodes)
+
+	for _, bc := range barcodes {
+		e.addItem(t, cart.CartID, bc, items[bc])
+	}
+
+	chkResp, chkRaw, out := e.checkout(t, cart.CartID, randomID(t, "exit-chk"))
+	require.Equal(t, http.StatusCreated, chkResp.StatusCode, "checkout body: %s", string(chkRaw))
+
+	whBody, err := json.Marshal(WebhookPaymentRequest{
+		OrderID:       out.OrderID,
+		Amount:        out.TotalAmount,
+		TransactionID: randomID(t, "TXN-EXIT"),
+	})
+	require.NoError(t, err)
+
+	whResp, whRaw := e.doJSON(t, http.MethodPost, "/webhooks/payment", whBody, map[string]string{
+		"X-Signature": signWebhook(t, whBody),
+	})
+	require.Equal(t, http.StatusOK, whResp.StatusCode, "webhook body: %s", string(whRaw))
+
+	token := extractExitQRPayload(t, whRaw)
+	verifyExitQR(t, token, out.OrderID)
+	return out.OrderID, token
+}
+
+func (e *TestEnv) exitProducts(t *testing.T) (*http.Response, []byte, ExitProductsResponse) {
+	t.Helper()
+	resp, raw := e.doJSON(t, http.MethodGet, "/exit-simulator/products", nil, nil)
+	var out ExitProductsResponse
+	_ = json.Unmarshal(raw, &out)
+	return resp, raw, out
+}
+
+func (e *TestEnv) exitPreview(t *testing.T, qrPayload string) (*http.Response, []byte, ExitPreviewResponse) {
+	t.Helper()
+	resp, raw := e.doJSON(t, http.MethodPost, "/exit-simulator/preview", ExitPreviewRequest{
+		ExitQRPayload: qrPayload,
+	}, nil)
+	var out ExitPreviewResponse
+	_ = json.Unmarshal(raw, &out)
+	return resp, raw, out
+}
+
+func (e *TestEnv) exitStart(t *testing.T, qrPayload, idempKey string) (*http.Response, []byte, ExitVerifyStartResponse) {
+	t.Helper()
+	headers := map[string]string{}
+	if idempKey != "" {
+		headers["Idempotency-Key"] = idempKey
+	}
+	resp, raw := e.doJSON(t, http.MethodPost, "/exit-simulator/verify", ExitVerifyStartRequest{
+		Action:        "start",
+		ExitQRPayload: qrPayload,
+	}, headers)
+	var out ExitVerifyStartResponse
+	_ = json.Unmarshal(raw, &out)
+	return resp, raw, out
+}
+
+func (e *TestEnv) exitFinish(t *testing.T, scanToken string, barcodes []string, idempKey string) (*http.Response, []byte, ExitVerifyFinishResponse) {
+	t.Helper()
+	headers := map[string]string{}
+	if idempKey != "" {
+		headers["Idempotency-Key"] = idempKey
+	}
+	resp, raw := e.doJSON(t, http.MethodPost, "/exit-simulator/verify", ExitVerifyFinishRequest{
+		Action:          "finish",
+		ScanToken:       scanToken,
+		ScannedBarcodes: barcodes,
+	}, headers)
+	var out ExitVerifyFinishResponse
+	_ = json.Unmarshal(raw, &out)
+	return resp, raw, out
+}
+
+func assertExitError(t *testing.T, resp *http.Response, raw []byte, wantHTTP int, wantCode string, wantConfirmedAt bool) {
+	t.Helper()
+	require.Equal(t, wantHTTP, resp.StatusCode, "body: %s", string(raw))
+
+	var errResp ExitErrorResponse
+	require.NoError(t, json.Unmarshal(raw, &errResp), "unmarshal error body: %s", string(raw))
+	require.Equal(t, wantCode, errResp.Error, "body: %s", string(raw))
+
+	if wantConfirmedAt {
+		require.NotNil(t, errResp.ConfirmedAt, "expected confirmed_at on %s: %s", wantCode, string(raw))
+		require.False(t, errResp.ConfirmedAt.IsZero())
+	} else {
+		require.Nil(t, errResp.ConfirmedAt, "expected no confirmed_at on %s: %s", wantCode, string(raw))
+	}
+}
+
+type phase1OrderSnapshot struct {
+	OrderID         string
+	Status          string
+	PaidAt          *time.Time
+	Stocks          map[string]int
+	OrderItemsCount int
+	OrderItemsSum   int
+	TxnCount        int
+}
+
+func snapshotPhase1State(t *testing.T, db *pgxpool.Pool, orderID string, barcodes []string) phase1OrderSnapshot {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	snap := phase1OrderSnapshot{
+		OrderID: orderID,
+		Stocks:  make(map[string]int, len(barcodes)),
+	}
+	require.NoError(t, db.QueryRow(ctx, `SELECT status::text, paid_at FROM orders WHERE id = $1`, orderID).Scan(&snap.Status, &snap.PaidAt))
+	require.NoError(t, db.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(subtotal), 0) FROM order_items WHERE order_id = $1`, orderID).Scan(&snap.OrderItemsCount, &snap.OrderItemsSum))
+	require.NoError(t, db.QueryRow(ctx, `SELECT COUNT(*) FROM payment_transactions WHERE order_id = $1`, orderID).Scan(&snap.TxnCount))
+
+	for _, bc := range barcodes {
+		var stock int
+		require.NoError(t, db.QueryRow(ctx, `SELECT stock FROM products WHERE barcode = $1`, bc).Scan(&stock), "stock for %s", bc)
+		snap.Stocks[bc] = stock
+	}
+	return snap
+}
+
+func assertPhase1StateUnchanged(t *testing.T, db *pgxpool.Pool, want phase1OrderSnapshot) {
+	t.Helper()
+	barcodes := make([]string, 0, len(want.Stocks))
+	for bc := range want.Stocks {
+		barcodes = append(barcodes, bc)
+	}
+	sort.Strings(barcodes)
+
+	got := snapshotPhase1State(t, db, want.OrderID, barcodes)
+	require.Equal(t, want.Status, got.Status, "orders.status must stay unchanged")
+	if want.PaidAt == nil {
+		require.Nil(t, got.PaidAt)
+	} else {
+		require.NotNil(t, got.PaidAt)
+		require.True(t, want.PaidAt.Equal(*got.PaidAt), "orders.paid_at must stay unchanged")
+	}
+	require.Equal(t, want.OrderItemsCount, got.OrderItemsCount, "order_items count must stay unchanged")
+	require.Equal(t, want.OrderItemsSum, got.OrderItemsSum, "order_items subtotal sum must stay unchanged")
+	require.Equal(t, want.TxnCount, got.TxnCount, "payment_transactions count must stay unchanged")
+	require.Equal(t, want.Stocks, got.Stocks, "products.stock must stay unchanged")
 }
