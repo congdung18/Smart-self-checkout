@@ -104,7 +104,7 @@ func (h *ExitHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	var err error
 	status := http.StatusOK
 	switch {
-	case req.Action == actionStart && req.QR != "" && req.Token == "" && req.Barcodes == nil:
+	case req.Action == actionStart && strings.TrimSpace(req.QR) != "" && req.Token == "" && req.Barcodes == nil:
 		result, err = h.service.Start(r.Context(), keys[0], req.QR)
 	case req.Action == actionFinish && req.QR == "" && req.Token != "" && len(req.Barcodes) > 0:
 		var replay bool
