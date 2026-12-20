@@ -6,12 +6,16 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"smart-self-checkout/internal/adapter/vietqr"
 	"smart-self-checkout/internal/domain"
+	"smart-self-checkout/internal/repository/postgres"
 	"smart-self-checkout/internal/service"
+	"smart-self-checkout/pkg/exitqr"
 )
 
 func assertOpenCart(t *testing.T, e *testEnv, cart string) {
@@ -24,6 +28,62 @@ func assertOpenCart(t *testing.T, e *testEnv, cart string) {
 	}
 }
 
+func TestPostgres_ReservedExitBarcode(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t, openTestPool(t))
+	cart := e.createCartWithItem(e.insertProduct(10, 2, true), 1)
+	reserved := exitqr.GenerateExitToken("ORD-1", time.Now(), e.exitSecret)
+	ordinary := "EXIT|" + nextID("SKU")
+	for _, code := range []string{reserved, ordinary} {
+		if _, err := e.pool.Exec(ctx, "INSERT INTO products (barcode,name,price,stock) VALUES ($1,'Test',5,1)", code); err != nil {
+			t.Fatal(err)
+		}
+		e.products = append(e.products, code)
+	}
+	exit := service.NewExitService(postgres.NewExitRepository(e.pool), e.txManager, service.ExitServiceConfig{})
+	items, err := exit.Products(ctx)
+	if err != nil || slices.ContainsFunc(items, func(p domain.ExitProduct) bool { return p.Barcode == reserved }) ||
+		!slices.ContainsFunc(items, func(p domain.ExitProduct) bool { return p.Barcode == ordinary }) {
+		t.Fatal("exit catalog must exclude only receipt-shaped codes")
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/carts/"+cart+"/items", strings.NewReader(`{"barcode":" `+reserved+` "}`))
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), reserved) {
+		t.Errorf("expected 400 without echoing QR, got %d", rec.Code)
+	}
+	summary, err := e.cartRepo.GetCartSummary(ctx, cart)
+	if err != nil || len(summary.Items) != 1 {
+		t.Fatal("reserved barcode modified cart")
+	}
+	// Simulate a cart created before the barcode reservation.
+	if err := e.cartRepo.AddItem(ctx, cart, reserved, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.cartSvc.UpdateItemQuantity(ctx, cart, reserved, 2); !errors.Is(err, domain.ErrReservedBarcode) {
+		t.Fatal("reserved barcode quantity increased")
+	}
+	key := nextID("checkout")
+	if _, err := e.orderSvc.Checkout(ctx, cart, key); !errors.Is(err, domain.ErrReservedBarcode) {
+		t.Fatal("checkout accepted a barcode the exit scanner rejects")
+	}
+	assertOpenCart(t, e, cart)
+	if _, err := e.cartSvc.RemoveItem(ctx, cart, reserved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.cartSvc.AddItem(ctx, cart, ordinary, 1); err != nil {
+		t.Fatal(err)
+	}
+	result, err := e.orderSvc.Checkout(ctx, cart, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.trackOrder(result.OrderID)
+	if result.IsReplay || result.TotalAmount != 15 {
+		t.Fatal("corrected cart did not check out normally")
+	}
+}
+
 func TestPostgres_CheckoutVietQRFailure(t *testing.T) {
 	ctx := context.Background()
 	e := newTestEnv(t, openTestPool(t))
@@ -33,6 +93,11 @@ func TestPostgres_CheckoutVietQRFailure(t *testing.T) {
 	key := nextID("checkout")
 	if _, err := broken.Checkout(ctx, cart, key); err == nil {
 		t.Fatal("expected VietQR generation to fail")
+	}
+	assertOpenCart(t, e, cart)
+	malformed := service.NewOrderService(e.orderRepo, e.cartRepo, e.productRepo, vietqr.NewGenerator("970436", "12 34", ""), e.txManager, e.exitSecret)
+	if _, err := malformed.Checkout(ctx, cart, key); err == nil {
+		t.Fatal("malformed account accepted")
 	}
 	assertOpenCart(t, e, cart)
 	if _, err := e.cartSvc.UpdateItemQuantity(ctx, cart, code, 1); err != nil {

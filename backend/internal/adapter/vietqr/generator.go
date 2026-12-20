@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"smart-self-checkout/internal/domain"
@@ -64,9 +65,22 @@ func NewGenerator(bankID, accountNo, accountName string, opts ...GeneratorOption
 	return g
 }
 
+// VietQR Quick Link accepts a BIN or bank alias and an alphanumeric account.
+// https://www.vietqr.io/qr-dong
+var (
+	bankIDPattern  = regexp.MustCompile(`^([0-9]{6}|[A-Za-z][A-Za-z0-9]*)$`)
+	accountPattern = regexp.MustCompile(`^[A-Za-z0-9]{1,19}$`)
+)
+
 func (g *Generator) Validate() error {
 	if strings.TrimSpace(g.bankID) == "" || strings.TrimSpace(g.accountNo) == "" {
 		return errors.New("VIETQR_BANK_ID and VIETQR_ACCOUNT_NO must be configured")
+	}
+	if !bankIDPattern.MatchString(g.bankID) {
+		return errors.New("VIETQR_BANK_ID must be a 6-digit BIN or bank alias")
+	}
+	if !accountPattern.MatchString(g.accountNo) {
+		return errors.New("VIETQR_ACCOUNT_NO must contain 1-19 ASCII letters or digits")
 	}
 	return nil
 }

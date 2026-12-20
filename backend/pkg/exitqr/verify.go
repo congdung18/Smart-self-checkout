@@ -27,6 +27,7 @@ func parseExitPayload(payload string) (string, time.Time, error) {
 // LooksLikeExitPayload identifies receipts for exclusion from barcode storage.
 // It does not authenticate them, including receipts signed by another store.
 func LooksLikeExitPayload(payload string) bool {
+	payload = strings.TrimSpace(payload)
 	if !strings.HasPrefix(payload, TokenPrefix+"|") {
 		return false
 	}

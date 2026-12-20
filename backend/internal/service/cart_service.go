@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"smart-self-checkout/internal/domain"
+	"smart-self-checkout/pkg/exitqr"
 )
 
 type CartServiceOption func(*CartService)
@@ -146,6 +147,9 @@ func (s *CartService) mutateCart(ctx context.Context, cartID string, fn func(txC
 }
 
 func (s *CartService) AddItem(ctx context.Context, cartID, barcode string, quantity int) (*domain.CartSummary, error) {
+	if exitqr.LooksLikeExitPayload(barcode) {
+		return nil, domain.ErrReservedBarcode
+	}
 	if quantity <= 0 {
 		quantity = 1
 	}
@@ -183,6 +187,9 @@ func (s *CartService) UpdateItemQuantity(ctx context.Context, cartID, barcode st
 
 	return s.mutateCart(ctx, cartID, func(txCtx context.Context, summary *domain.CartSummary) error {
 		if quantity > 0 {
+			if exitqr.LooksLikeExitPayload(barcode) {
+				return domain.ErrReservedBarcode
+			}
 			var item *domain.CartItem
 			for i, it := range summary.Items {
 				if it.Barcode == barcode {

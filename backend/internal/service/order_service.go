@@ -171,6 +171,10 @@ func (s *OrderService) Checkout(ctx context.Context, cartID, idempotencyKey stri
 		remaining := s.checkoutItemLimit
 		remainingAmount := math.MaxInt32
 		for _, it := range summary.Items {
+			// Carts created before the reservation may still contain receipt-shaped codes.
+			if exitqr.LooksLikeExitPayload(it.Barcode) {
+				return domain.ErrReservedBarcode
+			}
 			if !it.IsActive {
 				return domain.ErrProductInactive
 			}

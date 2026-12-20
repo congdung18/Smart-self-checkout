@@ -34,7 +34,13 @@ func NewExitService(repo domain.ExitRepository, tx domain.TxManager, cfg ExitSer
 }
 
 func (s *ExitService) Products(ctx context.Context) ([]domain.ExitProduct, error) {
-	return s.repo.ActiveProducts(ctx)
+	items, err := s.repo.ActiveProducts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(items, func(item domain.ExitProduct) bool {
+		return exitqr.LooksLikeExitPayload(item.Barcode)
+	}), nil
 }
 
 func (s *ExitService) paidOrder(ctx context.Context, id string, lock bool) (domain.ExitOrder, error) {
