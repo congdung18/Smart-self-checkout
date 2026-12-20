@@ -281,3 +281,52 @@ test('an interrupted request cannot override a recovered session', async () => {
   expect(state().phase).toBe('OPEN');
   expect(storage.read()).toEqual({ state: 'OPEN', attempt_id: 'first' });
 });
+
+test('repeated 503 pauses automatically and a manual retry keeps the exact scan', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, storage, scan } = setup();
+  api.finish.mockRejectedValue(new ApiError(503));
+  await session.preview('receipt');
+  await scan(['A', 'B', 'A']);
+  await jest.advanceTimersByTimeAsync(60000);
+  expect(api.finish).toHaveBeenCalledTimes(4);
+  expect(jest.getTimerCount()).toBe(0);
+  session.reset();
+  expect(state().phase).toBe('RETRY_FINISH');
+  expect(storage.read()).toMatchObject({ state: 'PENDING' });
+  api.finish.mockResolvedValueOnce(match);
+  await Promise.all([session.retryFinish(), session.retryFinish()]);
+  expect(api.finish).toHaveBeenCalledTimes(5);
+  for (const call of api.finish.mock.calls)
+    expect(call).toEqual(api.finish.mock.calls[0]);
+  expect(state().phase).toBe('OPEN');
+});
+
+test('wrong order keeps the gate closed; retry can still rescan with the same receipt', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, scan } = setup();
+  api.finish
+    .mockResolvedValueOnce({ ...match, order: 'other' })
+    .mockResolvedValueOnce(mismatch);
+  await session.preview('receipt');
+  await scan(['A']);
+  expect(state().phase).toBe('RETRY_FINISH');
+  expect(jest.getTimerCount()).toBe(0);
+  await session.retryFinish();
+  session.rescan();
+  expect(state()).toMatchObject({ phase: 'LOADING', units: [] });
+  expect(api.preview).toHaveBeenCalledTimes(1);
+});
+
+test('invalid JSON never causes a background submission loop', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, scan, storage } = setup();
+  api.finish.mockRejectedValueOnce(new SyntaxError());
+  await session.preview('receipt');
+  await scan(['A']);
+  expect(state().phase).toBe('RETRY_FINISH');
+  expect(jest.getTimerCount()).toBe(0);
+  expect(storage.read()).toMatchObject({ state: 'PENDING' });
+  await session.retryFinish();
+  expect(state().phase).toBe('OPEN');
+});

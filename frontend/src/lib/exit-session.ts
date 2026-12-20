@@ -3,13 +3,14 @@ import { createStore } from 'zustand/vanilla';
 import { ApiError } from './checkout';
 import {
   exitApi,
+  InvalidExitResponse,
   exitError,
   validBarcode,
   type Comparison,
   type Pending,
   type Product,
 } from './exit-api';
-import { exitStorage } from './exit-storage';
+import { CorruptExitEntry, exitStorage } from './exit-storage';
 
 export type Unit = Product & { id: string; unreadable: boolean };
 type Receipt = { qr: string; order: string; expires: number };
@@ -24,7 +25,8 @@ export type ExitState =
   | { phase: 'RESTORING' | 'IDLE' | 'PREVIEWING' | 'BLOCKED'; message?: string }
   | (Batch & { phase: 'LOADING' | 'STARTING'; message?: string })
   | (Scan & { phase: 'MOVING' | 'PAUSED' | 'CLEARING' })
-  | { phase: 'VERIFYING'; pending: Pending; batch?: Batch; message?: string }
+  | { phase: 'VERIFYING'; message?: string }
+  | { phase: 'RETRY_FINISH'; pending: Pending; batch?: Batch; message: string }
   | { phase: 'MISMATCH'; rows: Comparison[]; batch?: Batch }
   | { phase: 'OPEN'; attempt: string; restored: boolean };
 
@@ -53,7 +55,7 @@ export function createExitSession(
       message,
     });
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  const retryDelayMs = 2000;
+  const retryDelaysMs = [2000, 4000, 8000];
   function stop() {
     clearTimeout(retryTimer);
     transition({ phase: 'RESTORING' });
@@ -71,18 +73,26 @@ export function createExitSession(
           restored: true,
         });
       return verify(saved);
-    } catch {
+    } catch (error) {
+      if (error instanceof CorruptExitEntry)
+        return clearSession(
+          'Phiên lưu bị hỏng. Hãy dán lại mã ra cổng để kiểm tra.',
+        );
       blocked();
     }
   }
 
   function reset() {
     const { phase } = current();
-    if (phase === 'VERIFYING' || phase === 'RESTORING' || phase === 'BLOCKED')
+    if (['VERIFYING', 'RETRY_FINISH', 'RESTORING', 'BLOCKED'].includes(phase))
       return;
+    clearSession();
+  }
+
+  function clearSession(message?: string) {
     try {
       storage.clear();
-      idle();
+      idle(message);
     } catch {
       blocked();
     }
@@ -181,20 +191,53 @@ export function createExitSession(
     });
   }
 
-  // Each async operation owns one snapshot. Late replies cannot affect a new session.
-  async function verify(pending: Pending, batch?: Batch) {
-    const waiting = { phase: 'VERIFYING', pending, batch } as const;
+  function retryFinish() {
+    const state = current();
+    if (state.phase === 'RETRY_FINISH')
+      return verify(state.pending, state.batch);
+  }
+
+  // Keep the original key and scan order until the server returns a definitive result.
+  async function verify(pending: Pending, batch?: Batch, retries = 0) {
+    const waiting = { phase: 'VERIFYING' } as const;
     transition(waiting);
+    function pause(message: string) {
+      transition({ phase: 'RETRY_FINISH', pending, batch, message });
+    }
+
+    function scheduleRetry(message: string) {
+      const delay = retryDelaysMs[retries];
+      if (delay === undefined) return pause(message);
+      const retrying = { ...waiting, message: message + ' Đang thử lại…' };
+      transition(retrying);
+      retryTimer = setTimeout(() => {
+        if (current() === retrying) void verify(pending, batch, retries + 1);
+      }, delay);
+    }
+
     try {
       storage.save({ ...pending, state: 'PENDING' });
     } catch {
-      return scheduleRetry(storageError);
+      return scheduleRetry(
+        'Không thể lưu lượt quét. Hãy kiểm tra bộ nhớ trình duyệt.',
+      );
     }
+
+    let result: Awaited<ReturnType<typeof api.finish>>;
     try {
-      const result = await api.finish(pending);
+      result = await api.finish(pending);
+    } catch (error) {
       if (current() !== waiting) return;
-      if (batch && result.order !== batch.receipt.order)
-        return scheduleRetry('Máy chủ trả về đơn hàng khác.');
+      if (error instanceof InvalidExitResponse || error instanceof SyntaxError)
+        return pause('Phản hồi không hợp lệ. Cổng vẫn đóng.');
+      if (transient(error)) return scheduleRetry('Chưa nhận được kết quả.');
+      return clearSession(exitError(error));
+    }
+
+    if (current() !== waiting) return;
+    if (batch && result.order !== batch.receipt.order)
+      return pause('Máy chủ trả về đơn hàng khác. Cổng vẫn đóng.');
+    try {
       if (result.matched) {
         storage.save({ state: 'OPEN', attempt_id: result.attempt });
         transition({ phase: 'OPEN', attempt: result.attempt, restored: false });
@@ -202,24 +245,8 @@ export function createExitSession(
         storage.clear();
         transition({ phase: 'MISMATCH', rows: result.rows, batch });
       }
-    } catch (error) {
-      if (current() !== waiting) return;
-      if (transient(error))
-        return scheduleRetry('Chưa nhận được kết quả. Đang thử lại…');
-      try {
-        storage.clear();
-        idle(exitError(error));
-      } catch {
-        blocked();
-      }
-    }
-
-    function scheduleRetry(message: string) {
-      const retrying = { ...waiting, message };
-      transition(retrying);
-      retryTimer = setTimeout(() => {
-        if (current() === retrying) void verify(pending, batch);
-      }, retryDelayMs);
+    } catch {
+      pause('Không thể cập nhật phiên. Hãy kiểm tra bộ nhớ trình duyệt.');
     }
   }
 
@@ -241,6 +268,7 @@ export function createExitSession(
     start,
     readUnit,
     cleared,
+    retryFinish,
     rescan,
   };
 }

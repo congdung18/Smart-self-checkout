@@ -5,12 +5,20 @@ type Open = { state: 'OPEN'; attempt_id: string };
 type Saved = Open | (Pending & { state: 'PENDING' });
 const storageKey = JSON.stringify(['ssc-exit', config.api, config.store]);
 
+export class CorruptExitEntry extends Error {}
+
 export const exitStorage = {
   read(): Saved | null {
     const raw = window.sessionStorage.getItem(storageKey);
     if (raw === null) return null;
+    let entry: Record<string, unknown>;
+    try {
+      entry = record(JSON.parse(raw));
+    } catch {
+      throw new CorruptExitEntry();
+    }
     const { state, attempt_id, idempotency_key, scan_token, scanned_barcodes } =
-      record(JSON.parse(raw));
+      entry;
     if (state === 'OPEN' && typeof attempt_id === 'string' && attempt_id.trim())
       return { state, attempt_id };
     if (
@@ -25,7 +33,7 @@ export const exitStorage = {
     ) {
       return { state, idempotency_key, scan_token, scanned_barcodes };
     }
-    throw Error('Phiên kiểm tra không hợp lệ.');
+    throw new CorruptExitEntry();
   },
   save(entry: Saved) {
     window.sessionStorage.setItem(storageKey, JSON.stringify(entry));

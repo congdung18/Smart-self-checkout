@@ -40,3 +40,5 @@ Chỉ bật simulator trong môi trường phát triển. Áp dụng migration 0
 4. Chọn **Quét lại hàng hóa**. Đặt lại toàn bộ hàng theo thứ tự Aquafina, Coca-Cola, Coca-Cola rồi chạy. Cổng mở một lần. Tải lại trang chỉ hiện xác nhận. Chọn **Khách tiếp theo** và thử lại mã cũ để kiểm tra thông báo đơn đã qua cổng.
 
 Tab kiểm tra chỉ giữ mã ra cổng trong bộ nhớ. Khi chưa nhận được kết quả, tải lại đúng tab để gửi lại lượt quét đã lưu. Nếu kết quả sau khi tải lại là sai lệch, dán lại mã của cùng hóa đơn để quét lại.
+
+Nếu mạng gián đoạn hoặc máy chủ trả lỗi 5xx, tab kiểm tra tự gửi lại yêu cầu xác minh sau 2, 4 rồi 8 giây. Khi hết lượt thử hoặc nhận phản hồi sai định dạng, cổng vẫn đóng. Chọn **Thử xác minh lại** để gửi lại đúng lượt quét. Nếu dữ liệu lưu trong tab bị hỏng, ứng dụng xóa riêng mục đó và yêu cầu dán lại mã. Khi trình duyệt chặn truy cập bộ nhớ, hãy khôi phục quyền truy cập rồi chọn **Thử lại**.

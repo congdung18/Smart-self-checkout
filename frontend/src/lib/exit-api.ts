@@ -46,8 +46,10 @@ export function exitError(error: unknown) {
   }
   return 'Không thể xác nhận với máy chủ. Vui lòng thử lại.';
 }
+export class InvalidExitResponse extends Error {}
+
 function invalid(): never {
-  throw Error('Phản hồi kiểm tra hàng hóa không hợp lệ.');
+  throw new InvalidExitResponse('Phản hồi kiểm tra hàng hóa không hợp lệ.');
 }
 function nonempty(value: unknown) {
   return typeof value === 'string' && value.trim() ? value : invalid();
@@ -67,7 +69,7 @@ export function validBarcode(code: unknown): code is string {
 }
 function comparisonRow(raw: unknown): Comparison {
   const { barcode, product_name, expected, scanned, delta, status } =
-    record(raw);
+    responseRecord(raw);
   if (
     !validBarcode(barcode) ||
     typeof status !== 'string' ||
@@ -80,7 +82,10 @@ function comparisonRow(raw: unknown): Comparison {
     scanned < 0 ||
     typeof delta !== 'number' ||
     delta !== scanned - expected ||
-    (status === 'MATCH') !== (delta === 0)
+    (status === 'MATCH') !== (delta === 0) ||
+    (status === 'MISSING') !== delta < 0 ||
+    (status === 'UNEXPECTED') !== (delta > 0 && expected === 0) ||
+    (expected === 0 && scanned === 0)
   )
     invalid();
   return {
@@ -126,29 +131,52 @@ export const exitApi = {
     };
   },
   async finish({ idempotency_key, scan_token, scanned_barcodes }: Pending) {
-    const reply = record(
-      await request(
-        verify,
-        'POST',
-        { action: 'finish', scan_token, scanned_barcodes },
-        idempotency_key,
-      ),
+    const reply = await request(
+      verify,
+      'POST',
+      { action: 'finish', scan_token, scanned_barcodes },
+      idempotency_key,
     );
-    const { result, comparison } = reply;
-    if (
-      (result !== 'MATCH' && result !== 'MISMATCH') ||
-      !Array.isArray(comparison) ||
-      !comparison.length
-    )
-      invalid();
-    const rows = comparison.map(comparisonRow);
-    if ((result === 'MATCH') !== rows.every((row) => row.status === 'MATCH'))
-      invalid();
-    return {
-      matched: result === 'MATCH',
-      attempt: nonempty(reply.attempt_id),
-      order: nonempty(reply.order_id),
-      rows,
-    };
+    return parseFinish(reply, scanned_barcodes);
   },
 };
+
+function parseFinish(raw: unknown, barcodes: string[]) {
+  const reply = responseRecord(raw);
+  timestamp(reply.checked_at);
+  const { result, comparison } = reply;
+  if (
+    (result !== 'MATCH' && result !== 'MISMATCH') ||
+    !Array.isArray(comparison) ||
+    !comparison.length
+  )
+    invalid();
+  const rows = comparison.map(comparisonRow);
+  // A partial comparison must never authorize passage.
+  const counts = new Map<string, number>();
+  for (const code of barcodes) counts.set(code, (counts.get(code) ?? 0) + 1);
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (seen.has(row.barcode) || row.scanned !== (counts.get(row.barcode) ?? 0))
+      invalid();
+    seen.add(row.barcode);
+    counts.delete(row.barcode);
+  }
+  if (counts.size) invalid();
+  if ((result === 'MATCH') !== rows.every((row) => row.status === 'MATCH'))
+    invalid();
+  return {
+    matched: result === 'MATCH',
+    attempt: nonempty(reply.attempt_id),
+    order: nonempty(reply.order_id),
+    rows,
+  };
+}
+
+function responseRecord(value: unknown) {
+  try {
+    return record(value);
+  } catch {
+    return invalid();
+  }
+}

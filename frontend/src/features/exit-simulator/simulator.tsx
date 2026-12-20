@@ -120,6 +120,12 @@ export function ExitSimulator({
           {phase === 'BLOCKED' && (
             <Action title="Thử lại" onPress={() => void session.restore()} />
           )}
+          {phase === 'RETRY_FINISH' && (
+            <Action
+              title="Thử xác minh lại"
+              onPress={() => void session.retryFinish()}
+            />
+          )}
           {phase === 'IDLE' && <ReceiptInput session={session} />}
           {phase === 'PREVIEWING' && (
             <Text>Đang xác thực mã và tải danh mục…</Text>
