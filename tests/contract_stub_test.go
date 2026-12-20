@@ -1,7 +1,6 @@
 package tests_test
 
 import (
-	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -255,9 +254,21 @@ func newContractStubServerWithOpts(t *testing.T, opts stubOptions) *httptest.Ser
 		return nil
 	}
 
+	decodeStrictSingleJSON := func(r io.Reader, dst any) error {
+		dec := json.NewDecoder(r)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(dst); err != nil {
+			return err
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return fmt.Errorf("unexpected trailing JSON token")
+		}
+		return nil
+	}
+
 	looksLikeExitQRPayload := func(s string) bool {
-		parts := strings.Split(s, "|")
-		if len(parts) != 4 || parts[0] != "EXIT" || parts[1] == "" || !sig16HexPattern.MatchString(parts[3]) {
+		parts := strings.Split(strings.TrimSpace(s), "|")
+		if len(parts) != 4 || parts[0] != "EXIT" || parts[1] == "" || len(parts[3]) != 16 {
 			return false
 		}
 		_, err := time.Parse(time.RFC3339, parts[2])
@@ -802,12 +813,12 @@ func newContractStubServerWithOpts(t *testing.T, opts stubOptions) *httptest.Ser
 			// POST /exit-simulator/preview
 			if r.Method == http.MethodPost && path == "/exit-simulator/preview" {
 				var req ExitPreviewRequest
-				if err := decodeSingleJSON(r.Body, &req); err != nil || strings.TrimSpace(req.ExitQRPayload) == "" {
+				if err := decodeStrictSingleJSON(r.Body, &req); err != nil || strings.TrimSpace(req.ExitQRPayload) == "" {
 					writeExitErr(w, http.StatusBadRequest, "INVALID_REQUEST", nil)
 					return
 				}
 				mu.Lock()
-				ord, exitExpiresAt, errHTTP, errCode, confirmedAt := validateExitQRInLock(strings.TrimSpace(req.ExitQRPayload))
+				ord, exitExpiresAt, errHTTP, errCode, confirmedAt := validateExitQRInLock(req.ExitQRPayload)
 				mu.Unlock()
 				if errCode != "" {
 					writeExitErr(w, errHTTP, errCode, confirmedAt)
@@ -823,34 +834,27 @@ func newContractStubServerWithOpts(t *testing.T, opts stubOptions) *httptest.Ser
 			// POST /exit-simulator/verify
 			if r.Method == http.MethodPost && path == "/exit-simulator/verify" {
 				keys := r.Header.Values("Idempotency-Key")
-				if len(keys) != 1 || !uuidV4Regex.MatchString(strings.TrimSpace(keys[0])) {
+				if len(keys) != 1 || !uuidV4Regex.MatchString(keys[0]) {
 					writeExitErr(w, http.StatusBadRequest, "INVALID_REQUEST", nil)
 					return
 				}
-				idempKey := strings.ToLower(strings.TrimSpace(keys[0]))
+				idempKey := strings.ToLower(keys[0])
 
-				rawBody, err := io.ReadAll(r.Body)
-				if err != nil {
-					writeExitErr(w, http.StatusBadRequest, "INVALID_REQUEST", nil)
-					return
+				var req struct {
+					Action          string   `json:"action"`
+					ExitQRPayload   string   `json:"exit_qr_payload"`
+					ScanToken       string   `json:"scan_token"`
+					ScannedBarcodes []string `json:"scanned_barcodes"`
 				}
-				var envelope struct {
-					Action string `json:"action"`
-				}
-				if err := decodeSingleJSON(bytes.NewReader(rawBody), &envelope); err != nil {
+				if err := decodeStrictSingleJSON(r.Body, &req); err != nil {
 					writeExitErr(w, http.StatusBadRequest, "INVALID_REQUEST", nil)
 					return
 				}
 
-				switch envelope.Action {
-				case "start":
-					var req ExitVerifyStartRequest
-					if err := json.Unmarshal(rawBody, &req); err != nil || strings.TrimSpace(req.ExitQRPayload) == "" {
-						writeExitErr(w, http.StatusBadRequest, "INVALID_REQUEST", nil)
-						return
-					}
+				switch {
+				case req.Action == "start" && strings.TrimSpace(req.ExitQRPayload) != "" && req.ScanToken == "" && req.ScannedBarcodes == nil:
 					mu.Lock()
-					ord, _, errHTTP, errCode, confirmedAt := validateExitQRInLock(strings.TrimSpace(req.ExitQRPayload))
+					ord, _, errHTTP, errCode, confirmedAt := validateExitQRInLock(req.ExitQRPayload)
 					if errCode != "" {
 						mu.Unlock()
 						writeExitErr(w, errHTTP, errCode, confirmedAt)
@@ -872,13 +876,8 @@ func newContractStubServerWithOpts(t *testing.T, opts stubOptions) *httptest.Ser
 					})
 					return
 
-				case "finish":
-					var req ExitVerifyFinishRequest
-					if err := json.Unmarshal(rawBody, &req); err != nil || strings.TrimSpace(req.ScanToken) == "" || len(req.ScannedBarcodes) == 0 {
-						writeExitErr(w, http.StatusBadRequest, "INVALID_REQUEST", nil)
-						return
-					}
-					claims, ok := verifyScanToken(strings.TrimSpace(req.ScanToken))
+				case req.Action == "finish" && req.ExitQRPayload == "" && req.ScanToken != "" && len(req.ScannedBarcodes) > 0:
+					claims, ok := verifyScanToken(req.ScanToken)
 					if !ok || claims.OrderID == "" || strings.ToLower(claims.IdempotencyKey) != idempKey {
 						writeExitErr(w, http.StatusBadRequest, "INVALID_REQUEST", nil)
 						return

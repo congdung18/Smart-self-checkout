@@ -84,6 +84,9 @@ func TestP2_Edge_03_ReplayAfterScanDeadlineReturns200AndAlteredReturns409(t *tes
 	require.Equal(t, http.StatusOK, sResp.StatusCode, "start body: %s", string(sRaw))
 
 	if remaining := time.Until(sOut.FinishBy); remaining > 5*time.Second {
+		if os.Getenv("QA_REQUIRE_LIVE") == "1" {
+			t.Fatalf("QA_REQUIRE_LIVE=1 requires EXIT_SCAN_MAX_SECONDS<=5 (got finish_by %v away)", remaining)
+		}
 		t.Skipf("live server finish_by is %v away (set EXIT_SCAN_MAX_SECONDS<=5 to run)", remaining)
 	}
 
@@ -192,6 +195,10 @@ func TestP2_Edge_06_MalformedAndTrailingJSONReturn400(t *testing.T) {
 		{name: "verify trailing JSON garbage", path: "/exit-simulator/verify", body: []byte(`{"action":"start","exit_qr_payload":"` + exitQR + `"} {"extra":1}`), hdrs: map[string]string{"Idempotency-Key": newUUIDv4(t)}},
 		{name: "verify empty object", path: "/exit-simulator/verify", body: []byte(`{}`), hdrs: map[string]string{"Idempotency-Key": newUUIDv4(t)}},
 		{name: "verify whitespace qr on start", path: "/exit-simulator/verify", body: []byte(`{"action":"start","exit_qr_payload":"   "}`), hdrs: map[string]string{"Idempotency-Key": newUUIDv4(t)}},
+		{name: "preview unknown field", path: "/exit-simulator/preview", body: []byte(`{"exit_qr_payload":"` + exitQR + `","extra":1}`)},
+		{name: "verify unknown field", path: "/exit-simulator/verify", body: []byte(`{"action":"start","exit_qr_payload":"` + exitQR + `","extra":1}`), hdrs: map[string]string{"Idempotency-Key": newUUIDv4(t)}},
+		{name: "verify start with scan_token", path: "/exit-simulator/verify", body: []byte(`{"action":"start","exit_qr_payload":"` + exitQR + `","scan_token":"tok"}`), hdrs: map[string]string{"Idempotency-Key": newUUIDv4(t)}},
+		{name: "verify finish with exit_qr_payload", path: "/exit-simulator/verify", body: []byte(`{"action":"finish","exit_qr_payload":"` + exitQR + `","scan_token":"tok","scanned_barcodes":["89345601"]}`), hdrs: map[string]string{"Idempotency-Key": newUUIDv4(t)}},
 	}
 
 	for _, tc := range cases {

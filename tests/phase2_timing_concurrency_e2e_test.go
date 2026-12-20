@@ -112,6 +112,9 @@ func TestP2_Timing_02_FinishAtOrAfterDeadlineReturns410(t *testing.T) {
 
 	remaining := time.Until(sOut.FinishBy)
 	if remaining > 5*time.Second {
+		if os.Getenv("QA_REQUIRE_LIVE") == "1" {
+			t.Fatalf("QA_REQUIRE_LIVE=1 requires EXIT_SCAN_MAX_SECONDS<=5 (got finish_by %v away)", remaining)
+		}
 		t.Skipf("live server finish_by is %v away (set EXIT_SCAN_MAX_SECONDS<=5 to test live deadline expiry)", remaining)
 	}
 
