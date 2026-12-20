@@ -16,8 +16,11 @@ export function BatchEditor({
 }) {
   const [manual, setManual] = useState('');
   const code = manual.trim();
+  const { maxItems } = batch.receipt;
+  const full = batch.units.length >= maxItems;
+  const excess = batch.units.length - maxItems;
   function addManual() {
-    if (!validBarcode(code)) return;
+    if (full || !validBarcode(code)) return;
     session.add(code);
     setManual('');
   }
@@ -35,6 +38,8 @@ export function BatchEditor({
               className="h-12 flex-1"
               accessibilityLabel="Mã vạch thủ công"
               placeholder="Nhập mã vạch"
+              autoComplete="off"
+              editable={!full}
               autoCapitalize="none"
               autoCorrect={false}
               value={manual}
@@ -43,7 +48,7 @@ export function BatchEditor({
             />
             <Action
               title="Thêm"
-              disabled={!validBarcode(code)}
+              disabled={full || !validBarcode(code)}
               onPress={addManual}
             />
           </View>
@@ -56,6 +61,8 @@ export function BatchEditor({
                 key={product.barcode}
                 role="button"
                 accessibilityLabel={'Thêm ' + product.name}
+                disabled={full}
+                accessibilityState={{ disabled: full }}
                 onPress={() => session.add(product.barcode)}
                 className="flex-row items-center gap-3 border-b border-border px-2 py-3 hover:bg-muted"
               >
@@ -63,13 +70,22 @@ export function BatchEditor({
                   <Text className="font-semibold">{product.name}</Text>
                   <Text variant="muted">{product.barcode}</Text>
                 </View>
-                <Text className="text-2xl text-primary">+</Text>
+                {!full && <Text className="text-2xl text-primary">+</Text>}
               </Pressable>
             ))}
           </ScrollView>
         </View>
         <View className="gap-3 rounded-xl bg-background p-4 md:flex-1">
-          <Text variant="large">Băng chuyền · {batch.units.length} món</Text>
+          <Text variant="large">
+            Băng chuyền · {batch.units.length}/{maxItems} món
+          </Text>
+          {full && (
+            <Text accessibilityLiveRegion="polite" className="text-destructive">
+              {excess > 0
+                ? `Giới hạn đã thay đổi. Hãy xóa ít nhất ${excess} món để tiếp tục.`
+                : 'Đã đủ số món tối đa. Xóa bớt món nếu muốn thêm món khác.'}
+            </Text>
+          )}
           {!batch.units.length && (
             <Text variant="muted">
               Chọn từng món hoặc nhập mã trên bao bì để đặt hàng lên băng
@@ -115,7 +131,7 @@ export function BatchEditor({
           </ScrollView>
           <Action
             title="Bắt đầu băng chuyền"
-            disabled={!batch.units.length}
+            disabled={!batch.units.length || excess > 0}
             onPress={() => void session.start()}
           />
         </View>

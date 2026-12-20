@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, jest, test } from '@jest/globals';
-import { exitStorage } from './exit-storage';
+import { CorruptExitEntry, exitStorage } from './exit-storage';
 import { createExitSession } from './exit-session';
 
 const original = Object.getOwnPropertyDescriptor(window, 'sessionStorage');
@@ -73,12 +73,28 @@ test('one storage entry holds pending or OPEN with no leftover scan', () => {
   ).randomUUID;
   const pending = {
     state: 'PENDING' as const,
+    order_id: 'order',
     idempotency_key: randomId(),
     scan_token: randomId(),
     scanned_barcodes: ['A', 'B', 'A'],
   };
   exitStorage.save(pending);
   expect(exitStorage.read()).toEqual(pending);
+  const [key] = entries.keys();
+  const signature = randomId().replaceAll('-', '').slice(0, 16);
+  const qr = ['EXIT', 'other', '2026-01-01T00:00:00Z', signature].join('|');
+  for (const invalid of [
+    { ...pending, order_id: ' ' },
+    { ...pending, scanned_barcodes: [qr] },
+  ]) {
+    expect(() => exitStorage.save(invalid)).toThrow(CorruptExitEntry);
+    expect(exitStorage.read()).toEqual(pending);
+    entries.set(key, JSON.stringify(invalid));
+    expect(() => exitStorage.read()).toThrow(CorruptExitEntry);
+    exitStorage.save(pending);
+  }
+  entries.set(key, JSON.stringify({ ...pending, order_id: undefined }));
+  expect(() => exitStorage.read()).toThrow(CorruptExitEntry);
   exitStorage.save({ state: 'OPEN', attempt_id: 'first' });
   expect(entries.size).toBe(1);
   expect(exitStorage.read()).toEqual({ state: 'OPEN', attempt_id: 'first' });

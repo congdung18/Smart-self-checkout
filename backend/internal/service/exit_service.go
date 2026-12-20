@@ -88,7 +88,11 @@ func (s *ExitService) validateQR(ctx context.Context, qr string) (*domain.ExitPr
 	if !now.Before(expiry) {
 		return nil, time.Time{}, domain.ErrExitExpired
 	}
-	return &domain.ExitPreview{OrderID: id, ExpiresAt: expiry}, now, nil
+	limit, err := s.scanLimit(ctx, id)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return &domain.ExitPreview{OrderID: id, ExpiresAt: expiry, MaxItems: limit}, now, nil
 }
 
 func (s *ExitService) Preview(ctx context.Context, qr string) (*domain.ExitPreview, error) {
@@ -111,7 +115,7 @@ func (s *ExitService) Start(ctx context.Context, key, qr string) (*domain.ScanSt
 	if err != nil {
 		return nil, err
 	}
-	return &domain.ScanStart{Token: token, FinishBy: deadline}, nil
+	return &domain.ScanStart{Token: token, FinishBy: deadline, MaxItems: preview.MaxItems}, nil
 }
 
 func normalizeScans(scans []string) ([]string, error) {
@@ -214,17 +218,22 @@ func validateReplay(saved *domain.ExitAttempt, orderID string, codes []string) (
 	return saved, true, nil
 }
 
+func (s *ExitService) scanLimit(ctx context.Context, orderID string) (int, error) {
+	// A lower checkout limit must not block a previously paid order.
+	paid, err := s.repo.PaidUnitCount(ctx, orderID)
+	return max(s.cfg.MaxScanItems, paid), err
+}
+
 func (s *ExitService) checkScanLimit(ctx context.Context, orderID string, count int) error {
 	if count <= s.cfg.MaxScanItems {
 		return nil
 	}
-	// A lower checkout limit must not block a previously paid order.
-	paid, err := s.repo.PaidUnitCount(ctx, orderID)
+	limit, err := s.scanLimit(ctx, orderID)
 	if err != nil {
 		return err
 	}
-	if count > paid {
-		return domain.ErrExitRequest
+	if count > limit {
+		return &domain.ExitScanLimitError{Limit: limit}
 	}
 	return nil
 }

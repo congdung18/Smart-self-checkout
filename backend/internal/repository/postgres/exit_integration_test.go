@@ -270,11 +270,30 @@ func TestPostgres_ExitDeadlines(t *testing.T) {
 }
 
 func TestPostgres_ExitScanLimit(t *testing.T) {
-	f := setupExitWithLimits(t, 2, 3*time.Second)
+	f := setupExitWithLimits(t, 3, 3*time.Second)
+	checkLimit := func(rec *httptest.ResponseRecorder, want string) {
+		t.Helper()
+		const header = "X-Exit-Max-Scan-Items"
+		if rec.Header().Get(header) != want || rec.Header().Get("Access-Control-Expose-Headers") != header {
+			t.Fatalf("expected browser-visible scan limit %s, got %v", want, rec.Header())
+		}
+	}
+	checkLimit(f.preview(f.qr), "3")
+	// The two paid units must remain scannable even after reducing the limit.
+	f.api = exitRouter(f.testEnv, 1, 3*time.Second)
+	checkLimit(f.preview(f.qr), "2")
 	key := f.key()
-	token := f.start(key)
-	checkExit(t, f.finish(key, token, f.barcode, f.barcode, f.barcode), 400, "INVALID_REQUEST")
-	checkExit(t, f.finish(key, token, f.barcode, f.barcode), 201, "")
+	start := requestExit(f.api, exitPath+"verify", key, map[string]string{"action": "start", "exit_qr_payload": f.qr})
+	checkExit(t, start, 200, "")
+	checkLimit(start, "2")
+	var scan domain.ScanStart
+	if err := json.Unmarshal(start.Body.Bytes(), &scan); err != nil {
+		t.Fatal(err)
+	}
+	over := f.finish(key, scan.Token, f.barcode, f.barcode, f.barcode)
+	checkExit(t, over, 400, "INVALID_REQUEST")
+	checkLimit(over, "2")
+	checkExit(t, f.finish(key, scan.Token, f.barcode, f.barcode), 201, "")
 }
 
 func TestPostgres_ExitTimeoutAndRetry(t *testing.T) {

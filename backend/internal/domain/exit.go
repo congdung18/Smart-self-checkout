@@ -29,6 +29,11 @@ type ExitConfirmed struct{ At time.Time }
 
 func (*ExitConfirmed) Error() string { return "EXIT_ALREADY_CONFIRMED" }
 
+type ExitScanLimitError struct{ Limit int }
+
+func (*ExitScanLimitError) Error() string { return ErrExitRequest.Error() }
+func (*ExitScanLimitError) Unwrap() error { return ErrExitRequest }
+
 type ExitProduct struct {
 	Barcode string `json:"barcode"`
 	Name    string `json:"name"`
@@ -43,11 +48,13 @@ type ExitOrder struct {
 type ExitPreview struct {
 	OrderID   string    `json:"order_id"`
 	ExpiresAt time.Time `json:"exit_expires_at"`
+	MaxItems  int       `json:"-"`
 }
 
 type ScanStart struct {
 	Token    string    `json:"scan_token"`
 	FinishBy time.Time `json:"finish_by"`
+	MaxItems int       `json:"-"`
 }
 
 type ComparisonRow struct {

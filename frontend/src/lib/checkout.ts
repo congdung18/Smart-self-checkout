@@ -127,16 +127,20 @@ export class ApiError extends Error {
     public status: number,
     public detail?: string,
     public confirmedAt?: string,
+    public headers?: Headers,
   ) {
     super(detail || 'Máy chủ trả về lỗi (' + status + ').');
   }
 }
-export async function request(
+export async function request(...args: Parameters<typeof requestWithHeaders>) {
+  return (await requestWithHeaders(...args)).data;
+}
+export async function requestWithHeaders(
   path: string,
   method = 'GET',
   body?: unknown,
   key?: string,
-): Promise<unknown> {
+): Promise<{ data: unknown; headers: Headers }> {
   if (!config.api) throw Error('Chưa cấu hình EXPO_PUBLIC_API_URL.');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
@@ -157,9 +161,11 @@ export async function request(
         response.status,
         typeof body?.error === 'string' ? body.error : undefined,
         typeof body?.confirmed_at === 'string' ? body.confirmed_at : undefined,
+        response.headers,
       );
     }
-    return response.status === 204 ? null : await response.json();
+    const data = response.status === 204 ? null : await response.json();
+    return { data, headers: response.headers };
   } finally {
     clearTimeout(timer);
   }

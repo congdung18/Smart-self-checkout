@@ -1,9 +1,16 @@
-import { ApiError, barcodeMaxLength, record, request } from './checkout';
+import {
+  ApiError,
+  barcodeMaxLength,
+  record,
+  request,
+  requestWithHeaders,
+} from './checkout';
 
 const base = '/exit-simulator';
 const verify = base + '/verify';
 export type Product = { barcode: string; name: string };
 export type Pending = {
+  order_id: string;
   idempotency_key: string;
   scan_token: string;
   scanned_barcodes: string[];
@@ -33,6 +40,7 @@ const messages: Record<string, string> = {
   INVALID_REQUEST: 'Dữ liệu lượt quét không hợp lệ.',
 };
 export function exitError(error: unknown) {
+  if (error instanceof InvalidExitResponse) return error.message;
   if (error instanceof ApiError) {
     if (error.status === 404)
       return 'Chức năng kiểm tra tại cổng chưa được bật.';
@@ -48,6 +56,22 @@ export function exitError(error: unknown) {
 }
 export class InvalidExitResponse extends Error {}
 
+export function scanLimit(headers?: Headers) {
+  const raw = headers?.get('X-Exit-Max-Scan-Items');
+  if (!raw || !/^[1-9]\d*$/.test(raw)) return;
+  const limit = Number(raw);
+  if (Number.isSafeInteger(limit)) return limit;
+}
+
+function requiredLimit(headers: Headers) {
+  const limit = scanLimit(headers);
+  if (!limit)
+    throw new InvalidExitResponse(
+      'Không đọc được giới hạn số món. Hãy kiểm tra phiên bản API và cấu hình máy chủ.',
+    );
+  return limit;
+}
+
 function invalid(): never {
   throw new InvalidExitResponse('Phản hồi kiểm tra hàng hóa không hợp lệ.');
 }
@@ -58,13 +82,32 @@ function timestamp(value: unknown) {
   const time = Date.parse(nonempty(value));
   return Number.isFinite(time) ? time : invalid();
 }
+// Mirror exitqr.LooksLikeExitPayload without authenticating the receipt.
+const exitTimestamp =
+  /^\d{4}-\d\d-\d\dT\d{1,2}:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:\d\d)$/;
+const exitSignatureBytes = 16;
+function looksLikeExitPayload(code: string) {
+  if (!code.startsWith('EXIT|')) return false;
+  const parts = code.split('|');
+  return (
+    parts.length === 4 &&
+    !!parts[1] &&
+    exitTimestamp.test(parts[2]) &&
+    new TextEncoder().encode(parts[3]).length === exitSignatureBytes
+  );
+}
+
 export function validBarcode(code: unknown): code is string {
   return (
     typeof code === 'string' &&
     !!code.trim() &&
     code === code.trim() &&
+    // Go's strings.TrimSpace also strips NEXT LINE, unlike JS trim().
+    !code.startsWith('\u0085') &&
+    !code.endsWith('\u0085') &&
     !code.includes('\0') &&
-    Array.from(code).length <= barcodeMaxLength
+    Array.from(code).length <= barcodeMaxLength &&
+    !looksLikeExitPayload(code)
   );
 }
 function comparisonRow(raw: unknown): Comparison {
@@ -99,12 +142,18 @@ function comparisonRow(raw: unknown): Comparison {
 }
 export const exitApi = {
   async preview(qr: string) {
-    const preview = record(
-      await request(base + '/preview', 'POST', { exit_qr_payload: qr }),
+    const { data, headers } = await requestWithHeaders(
+      base + '/preview',
+      'POST',
+      {
+        exit_qr_payload: qr,
+      },
     );
+    const preview = record(data);
     return {
       order: nonempty(preview.order_id),
       expires: timestamp(preview.exit_expires_at),
+      maxItems: requiredLimit(headers),
     };
   },
   async products(): Promise<Product[]> {
@@ -117,17 +166,17 @@ export const exitApi = {
     });
   },
   async start(qr: string, key: string) {
-    const started = record(
-      await request(
-        verify,
-        'POST',
-        { action: 'start', exit_qr_payload: qr },
-        key,
-      ),
+    const { data, headers } = await requestWithHeaders(
+      verify,
+      'POST',
+      { action: 'start', exit_qr_payload: qr },
+      key,
     );
+    const started = record(data);
     return {
       token: nonempty(started.scan_token),
       deadline: timestamp(started.finish_by),
+      maxItems: requiredLimit(headers),
     };
   },
   async finish({ idempotency_key, scan_token, scanned_barcodes }: Pending) {

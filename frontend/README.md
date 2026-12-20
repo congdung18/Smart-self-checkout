@@ -39,6 +39,10 @@ Chỉ bật simulator trong môi trường phát triển. Áp dụng migration 0
 3. Khi băng chuyền dừng, chọn **Đặt lại và quét tiếp**. Cổng phải đóng vì thiếu một lon Coca-Cola và có thêm một gói Oishi.
 4. Chọn **Quét lại hàng hóa**. Đặt lại toàn bộ hàng theo thứ tự Aquafina, Coca-Cola, Coca-Cola rồi chạy. Cổng mở một lần. Tải lại trang chỉ hiện xác nhận. Chọn **Khách tiếp theo** và thử lại mã cũ để kiểm tra thông báo đơn đã qua cổng.
 
-Tab kiểm tra chỉ giữ mã ra cổng trong bộ nhớ. Khi chưa nhận được kết quả, tải lại đúng tab để gửi lại lượt quét đã lưu. Nếu kết quả sau khi tải lại là sai lệch, dán lại mã của cùng hóa đơn để quét lại.
+Chạy cùng phiên bản Go API và Expo Web để trình duyệt đọc được header `X-Exit-Max-Scan-Items` khi xác thực và bắt đầu quét. API lấy số lớn hơn giữa `EXIT_MAX_SCAN_ITEMS` và tổng số món đã mua. Mỗi món tính riêng, kể cả mã trùng. Nếu giới hạn giảm trong khi quét, xóa bớt món trên băng chuyền rồi bắt đầu lượt mới. Máy chủ quyết định thời hạn QR.
+
+Tab kiểm tra chỉ giữ mã ra cổng trong bộ nhớ. Khi chưa nhận được kết quả, tải lại đúng tab để gửi lại lượt quét đã lưu. Ứng dụng đối chiếu `order_id` đã lưu trước khi hiển thị kết quả. Nếu API tạm tắt (404) hoặc giới hạn tần suất (429), chọn **Thử xác minh lại** khi dịch vụ sẵn sàng.
+
+Nếu sau khi tải lại, máy chủ báo vượt số món, dán lại mã của cùng hóa đơn để chỉnh lô vừa quét. Danh sách chờ chỉnh sửa chỉ còn trong bộ nhớ của trang. Nếu kết quả là sai lệch, chọn **Quét lại hàng hóa** và dán lại mã cùng hóa đơn để nạp lại từ đầu. Phiên chờ của phiên bản cũ thiếu `order_id` cần xác thực lại.
 
 Nếu mạng gián đoạn hoặc máy chủ trả lỗi 5xx, tab kiểm tra tự gửi lại yêu cầu xác minh sau 2, 4 rồi 8 giây. Khi hết lượt thử hoặc nhận phản hồi sai định dạng, cổng vẫn đóng. Chọn **Thử xác minh lại** để gửi lại đúng lượt quét. Nếu dữ liệu lưu trong tab bị hỏng, ứng dụng xóa riêng mục đó và yêu cầu dán lại mã. Khi trình duyệt chặn truy cập bộ nhớ, hãy khôi phục quyền truy cập rồi chọn **Thử lại**.

@@ -7,43 +7,54 @@ import { ExitSimulator } from './simulator';
 // The first render loads native components lazily when Jest has no transform cache.
 const initialRenderTimeoutMs = 30000;
 
-test('a pending finish restored on mount has no edit, restart or cancel controls', async () => {
-  const randomId = jest.requireActual<{ randomUUID: () => string }>(
-    'node:crypto',
-  ).randomUUID;
-  const pending = {
-    state: 'PENDING' as const,
-    idempotency_key: randomId(),
-    scan_token: randomId(),
-    scanned_barcodes: ['A', 'A'],
-  };
-  const storage = {
-    read: () => pending,
-    save: jest.fn<() => void>(),
-    clear: jest.fn<() => void>(),
-  };
-  type FinishResult = Awaited<ReturnType<typeof exitApi.finish>>;
-  const response = Promise.withResolvers<FinishResult>();
-  const finish = jest.fn<typeof exitApi.finish>(() => response.promise);
-  const session = createExitSession({ ...exitApi, finish }, storage, randomId);
-  const screen = await render(<ExitSimulator createSession={() => session} />);
-  expect(screen.getByText('Đang đối chiếu hàng hóa…')).toBeTruthy();
-  expect(screen.queryAllByRole('button')).toHaveLength(0);
-  expect(screen.queryByLabelText('Mã vạch thủ công')).toBeNull();
-  expect(finish).toHaveBeenCalledWith(pending);
-  await act(async () => {
-    response.resolve({
-      matched: true,
-      attempt: randomId(),
-      order: 'order',
-      rows: [],
+test(
+  'restored finish locks all controls',
+  async () => {
+    const randomId = jest.requireActual<{ randomUUID: () => string }>(
+      'node:crypto',
+    ).randomUUID;
+    const pending = {
+      state: 'PENDING' as const,
+      order_id: 'order',
+      idempotency_key: randomId(),
+      scan_token: randomId(),
+      scanned_barcodes: ['A', 'A'],
+    };
+    const storage = {
+      read: () => pending,
+      save: jest.fn<() => void>(),
+      clear: jest.fn<() => void>(),
+    };
+    type FinishResult = Awaited<ReturnType<typeof exitApi.finish>>;
+    const response = Promise.withResolvers<FinishResult>();
+    const finish = jest.fn<typeof exitApi.finish>(() => response.promise);
+    const session = createExitSession(
+      { ...exitApi, finish },
+      storage,
+      randomId,
+    );
+    const screen = await render(
+      <ExitSimulator createSession={() => session} />,
+    );
+    expect(screen.getByText('Đang đối chiếu hàng hóa…')).toBeTruthy();
+    expect(screen.queryAllByRole('button')).toHaveLength(0);
+    expect(screen.queryByLabelText('Mã vạch thủ công')).toBeNull();
+    expect(finish).toHaveBeenCalledWith(pending);
+    await act(async () => {
+      response.resolve({
+        matched: true,
+        attempt: randomId(),
+        order: 'order',
+        rows: [],
+      });
+      await response.promise;
     });
-    await response.promise;
-  });
-  expect(screen.getByText('Cổng đã mở')).toBeTruthy();
-  expect(finish).toHaveBeenCalledTimes(1);
-  await screen.unmount();
-}, initialRenderTimeoutMs);
+    expect(screen.getByText('Cổng đã mở')).toBeTruthy();
+    expect(finish).toHaveBeenCalledTimes(1);
+    await screen.unmount();
+  },
+  initialRenderTimeoutMs,
+);
 
 test('restoring OPEN displays the saved receipt without resubmission', async () => {
   const storage = {
@@ -68,6 +79,7 @@ test('a damaged response keeps the batch locked until a manual retry succeeds', 
   ).randomUUID;
   const pending = {
     state: 'PENDING' as const,
+    order_id: 'order',
     idempotency_key: randomId(),
     scan_token: randomId(),
     scanned_barcodes: ['A'],
@@ -123,9 +135,17 @@ test('catalog, manual entry and repositioning lead to a discrepancy and a clean 
   });
   const session = createExitSession(
     {
-      preview: async () => ({ order: 'order', expires: Date.now() + 60000 }),
+      preview: async () => ({
+        order: 'order',
+        expires: Date.now() + 60000,
+        maxItems: 1,
+      }),
       products: async () => [{ name: 'Milk', barcode: 'A' }],
-      start: async () => ({ token: randomId(), deadline: Date.now() + 60000 }),
+      start: async () => ({
+        token: randomId(),
+        deadline: Date.now() + 60000,
+        maxItems: 1,
+      }),
       finish,
     },
     storage,
@@ -142,7 +162,11 @@ test('catalog, manual entry and repositioning lead to a discrepancy and a clean 
     await fireEvent.changeText(screen.getByLabelText('Exit QR'), 'receipt');
     await press('Xác thực mã');
     await press('Thêm Milk');
+    expect(screen.getByLabelText('Thêm Milk')).toBeDisabled();
+    expect(screen.getByLabelText('Mã vạch thủ công')).toBeDisabled();
+    expect(screen.getByLabelText('Bắt đầu băng chuyền')).toBeEnabled();
     await press('Xóa món 1');
+    expect(screen.getByLabelText('Thêm Milk')).toBeEnabled();
     await fireEvent.changeText(
       screen.getByLabelText('Mã vạch thủ công'),
       ' B ',
@@ -159,7 +183,7 @@ test('catalog, manual entry and repositioning lead to a discrepancy and a clean 
     expect(finish.mock.calls[0][0].scanned_barcodes).toEqual(['B']);
     expect(screen.getByText(/Chưa mua/)).toBeTruthy();
     await press('Quét lại hàng hóa');
-    expect(screen.getByText('Băng chuyền · 0 món')).toBeTruthy();
+    expect(screen.getByText('Băng chuyền · 0/1 món')).toBeTruthy();
     await press('Hủy phiên');
     expect(screen.getByLabelText('Exit QR')).toBeTruthy();
   } finally {

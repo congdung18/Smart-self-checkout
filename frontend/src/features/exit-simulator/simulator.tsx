@@ -85,14 +85,16 @@ export function ExitSimulator({
     return session.stop;
   }, [session]);
   const phase = state.phase;
-  const cancellable = [
-    'PREVIEWING',
-    'LOADING',
-    'STARTING',
-    'MOVING',
-    'PAUSED',
-    'CLEARING',
-  ].includes(phase);
+  const cancellable =
+    (state.phase === 'IDLE' && !!state.resume) ||
+    [
+      'PREVIEWING',
+      'LOADING',
+      'STARTING',
+      'MOVING',
+      'PAUSED',
+      'CLEARING',
+    ].includes(phase);
   return (
     <ScrollView
       className="flex-1 bg-background"

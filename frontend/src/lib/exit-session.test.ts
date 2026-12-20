@@ -5,9 +5,12 @@ import { createExitSession } from './exit-session';
 import type { exitStorage } from './exit-storage';
 
 type Saved = ReturnType<typeof exitStorage.read>;
+const randomId = jest.requireActual<{ randomUUID: () => string }>(
+  'node:crypto',
+).randomUUID;
 const match = { matched: true, attempt: 'first', order: 'order', rows: [] };
 const mismatch = { ...match, matched: false };
-function setup() {
+function setup(maxItems = 10) {
   let saved: Saved = null;
   const storage = {
     read: () => saved,
@@ -19,17 +22,18 @@ function setup() {
     }),
   };
   const api = {
-    preview: jest
-      .fn<typeof exitApi.preview>()
-      .mockResolvedValue({ order: 'order', expires: Date.now() + 10000 }),
+    preview: jest.fn<typeof exitApi.preview>().mockResolvedValue({
+      order: 'order',
+      expires: Date.now() + 10000,
+      maxItems,
+    }),
     products: jest
       .fn<typeof exitApi.products>()
       .mockResolvedValue([{ barcode: 'A', name: 'Milk' }]),
     start: jest.fn<typeof exitApi.start>().mockResolvedValue({
-      token: jest
-        .requireActual<{ randomUUID: () => string }>('node:crypto')
-        .randomUUID(),
+      token: randomId(),
       deadline: Date.now() + 30000,
+      maxItems,
     }),
     finish: jest.fn<typeof exitApi.finish>().mockResolvedValue(match),
   };
@@ -117,15 +121,23 @@ test('rescan uses a new key and clears the batch without another preview', async
   expect(state().phase).toBe('OPEN');
 });
 
-test('an expired receipt cannot be reused after a mismatch', async () => {
+test('only the server can expire a QR, including on rescan with a fast client clock', async () => {
   jest.useFakeTimers();
   const { session, api, scan, state } = setup();
+  jest.advanceTimersByTime(11000);
   api.finish.mockResolvedValueOnce(mismatch);
   await session.preview('receipt');
   await scan(['B']);
-  jest.advanceTimersByTime(11000);
   session.rescan();
-  expect(state().phase).toBe('IDLE');
+  expect(state().phase).toBe('LOADING');
+  api.start.mockRejectedValueOnce(new ApiError(410, 'EXIT_QR_EXPIRED'));
+  session.add('A');
+  await session.start();
+  expect(api.start).toHaveBeenCalledTimes(2);
+  expect(state()).toMatchObject({
+    phase: 'IDLE',
+    message: expect.stringContaining('hết hạn'),
+  });
 });
 
 test('cancel ignores late start responses, timeout discards the start key', async () => {
@@ -142,6 +154,21 @@ test('cancel ignores late start responses, timeout discards the start key', asyn
   expect(api.finish).not.toHaveBeenCalled();
 });
 
+test('a disabled simulator at start keeps the batch editable', async () => {
+  const { session, api, state } = setup();
+  await session.preview('receipt');
+  session.add('A');
+  api.start.mockRejectedValueOnce(new ApiError(404));
+  await session.start();
+  expect(state()).toMatchObject({
+    phase: 'LOADING',
+    units: [{ barcode: 'A' }],
+  });
+  await session.start();
+  expect(state().phase).toBe('MOVING');
+  expect(api.start.mock.calls[0][1]).not.toBe(api.start.mock.calls[1][1]);
+});
+
 test('refresh replays a lost finish after expiry and restores OPEN only once', async () => {
   jest.useFakeTimers();
   const { session, api, storage, scan, create } = setup();
@@ -151,6 +178,7 @@ test('refresh replays a lost finish after expiry and restores OPEN only once', a
   const pending = storage.read();
   expect(pending).toMatchObject({
     state: 'PENDING',
+    order_id: 'order',
     scanned_barcodes: ['A', 'A'],
   });
   expect(JSON.stringify(pending)).not.toContain('receipt');
@@ -177,6 +205,120 @@ test('refresh replays a lost finish after expiry and restores OPEN only once', a
   next.reset();
   expect(storage.read()).toBeNull();
 });
+
+test('404 preserves the pending scan and a wrong order after reload cannot open the gate', async () => {
+  const { session, api, scan, storage, create, state } = setup();
+  api.finish
+    .mockRejectedValueOnce(new ApiError(404))
+    .mockResolvedValueOnce({ ...match, order: 'other' });
+  await session.preview('receipt');
+  await scan(['A', 'B', 'A']);
+  session.reset();
+  expect(state().phase).toBe('RETRY_FINISH');
+  const pending = storage.read();
+  expect(pending).toMatchObject({ state: 'PENDING', order_id: 'order' });
+  session.stop();
+  const restored = create();
+  await restored.restore();
+  expect(restored.store.getState().phase).toBe('RETRY_FINISH');
+  expect(storage.read()).toEqual(pending);
+  await restored.retryFinish();
+  expect(api.finish.mock.calls[2][0]).toMatchObject(
+    api.finish.mock.calls[0][0],
+  );
+  expect(restored.store.getState().phase).toBe('OPEN');
+});
+
+test('rate limiting and a reduced limit after reload allow correction only for the original order', async () => {
+  const { session, api, scan, storage, create, state } = setup(3);
+  api.finish
+    .mockRejectedValueOnce(new ApiError(429))
+    .mockRejectedValueOnce(
+      new ApiError(
+        400,
+        'INVALID_REQUEST',
+        undefined,
+        new Headers({ 'X-Exit-Max-Scan-Items': '2' }),
+      ),
+    );
+  await session.preview('receipt');
+  await scan(['A', 'B', 'A']);
+  expect(state().phase).toBe('RETRY_FINISH');
+  expect(storage.read()).toMatchObject({ state: 'PENDING' });
+  session.stop();
+  const restored = create();
+  await restored.restore();
+  expect(storage.read()).toBeNull();
+  const preview = { order: 'order', expires: Date.now() + 10000, maxItems: 2 };
+  api.preview
+    .mockResolvedValueOnce({ ...preview, order: 'other' })
+    .mockResolvedValueOnce(preview);
+  await restored.preview('wrong');
+  expect(restored.store.getState().phase).toBe('IDLE');
+  await restored.preview('receipt');
+  const batch = restored.store.getState();
+  if (batch.phase !== 'LOADING') throw Error('Expected editable batch');
+  expect(batch.units.map((unit) => unit.barcode)).toEqual(['A', 'B', 'A']);
+  await restored.start();
+  expect(api.start).toHaveBeenCalledTimes(1);
+  restored.edit(batch.units[1].id, 'remove');
+  await restored.start();
+  expect(api.start.mock.calls[1][1]).not.toBe(api.start.mock.calls[0][1]);
+});
+
+test('a foreign receipt is never scanned and the limit counts duplicate items', async () => {
+  const { session, api, scan } = setup(2);
+  const signature = randomId().replaceAll('-', '').slice(0, 16);
+  await session.preview('receipt');
+  await scan([
+    '  EXIT|other|2026-01-01T00:00:00Z|' + signature + ' ',
+    'A',
+    'A',
+    'B',
+  ]);
+  expect(api.finish.mock.calls[0][0].scanned_barcodes).toEqual(['A', 'A']);
+});
+
+test.each(['start', 'finish'])(
+  'a lower limit on %s returns the original units for correction',
+  async (phase) => {
+    const { session, api, scan, state, storage } = setup(3);
+    if (phase === 'start') {
+      api.start.mockResolvedValueOnce({
+        token: randomId(),
+        deadline: Date.now() + 30000,
+        maxItems: 2,
+      });
+    } else {
+      api.finish.mockRejectedValueOnce(
+        new ApiError(
+          400,
+          'INVALID_REQUEST',
+          undefined,
+          new Headers({ 'X-Exit-Max-Scan-Items': '2' }),
+        ),
+      );
+    }
+    await session.preview('receipt');
+    await scan(['A', 'B', 'A']);
+    expect(state()).toMatchObject({
+      phase: 'LOADING',
+      receipt: { maxItems: 2 },
+      units: [{ barcode: 'A' }, { barcode: 'B' }, { barcode: 'A' }],
+    });
+    expect(storage.read()).toBeNull();
+    await session.start();
+    expect(api.start).toHaveBeenCalledTimes(1);
+    session.edit('2', 'remove');
+    await scan([]);
+    expect(api.finish.mock.calls.at(-1)?.[0].scanned_barcodes).toEqual([
+      'A',
+      'A',
+    ]);
+    expect(api.start.mock.calls[0][1]).not.toBe(api.start.mock.calls[1][1]);
+    expect(state().phase).toBe('OPEN');
+  },
+);
 
 test('5xx retries identical finish and does not unlock the screen', async () => {
   jest.useFakeTimers();
