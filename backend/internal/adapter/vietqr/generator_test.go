@@ -7,6 +7,32 @@ import (
 	"smart-self-checkout/internal/adapter/vietqr"
 )
 
+func TestGeneratorPaymentIdentifiers(t *testing.T) {
+	for _, tc := range []struct {
+		bank, account string
+		valid         bool
+	}{
+		{"970436", "000123", true},
+		{"ICB", "A123", true},
+		{"Vietinbank", strings.Repeat("1", 19), true},
+		{"97043", "123", false},
+		{"9704360", "123", false},
+		{"VCB/abc", "123", false},
+		{"VC B", "123", false},
+		{"970436", "12 34", false},
+		{"970436", "123&amount=1", false},
+		{"970436", "123-45", false},
+		{"970436", strings.Repeat("1", 20), false},
+	} {
+		g := vietqr.NewGenerator(tc.bank, tc.account, "")
+		err := g.Validate()
+		info, genErr := g.Generate("ORD-1", 100)
+		if (err == nil) != tc.valid || (genErr == nil) != tc.valid || (info != nil) != tc.valid {
+			t.Errorf("bank=%q account=%q: Validate=%v Generate=%v", tc.bank, tc.account, err, genErr)
+		}
+	}
+}
+
 func TestGenerator_Generate(t *testing.T) {
 	gen := vietqr.NewGenerator("970436", "1234567890", "TEST MERCHANT")
 

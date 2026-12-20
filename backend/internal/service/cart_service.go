@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"smart-self-checkout/internal/domain"
+	"smart-self-checkout/pkg/exitqr"
 )
 
 type CartServiceOption func(*CartService)
@@ -113,15 +114,15 @@ func validateCartOverflow(summary *domain.CartSummary, barcode string, unitPrice
 	}
 	newSubtotal := price64 * targetQty
 
-	var otherTotal int64
+	remaining := int64(math.MaxInt32) - newSubtotal
 	for _, it := range summary.Items {
 		if it.Barcode == barcode {
 			continue
 		}
-		otherTotal += int64(it.Subtotal)
-	}
-	if otherTotal+newSubtotal > int64(math.MaxInt32) {
-		return domain.ErrCartOverflow
+		if int64(it.Subtotal) > remaining {
+			return domain.ErrCartOverflow
+		}
+		remaining -= int64(it.Subtotal)
 	}
 	return nil
 }
@@ -146,6 +147,9 @@ func (s *CartService) mutateCart(ctx context.Context, cartID string, fn func(txC
 }
 
 func (s *CartService) AddItem(ctx context.Context, cartID, barcode string, quantity int) (*domain.CartSummary, error) {
+	if exitqr.LooksLikeExitPayload(barcode) {
+		return nil, domain.ErrReservedBarcode
+	}
 	if quantity <= 0 {
 		quantity = 1
 	}
@@ -183,25 +187,27 @@ func (s *CartService) UpdateItemQuantity(ctx context.Context, cartID, barcode st
 
 	return s.mutateCart(ctx, cartID, func(txCtx context.Context, summary *domain.CartSummary) error {
 		if quantity > 0 {
-			var found bool
-			var unitPrice int
-			var isActive bool
-			for _, it := range summary.Items {
+			if exitqr.LooksLikeExitPayload(barcode) {
+				return domain.ErrReservedBarcode
+			}
+			var item *domain.CartItem
+			for i, it := range summary.Items {
 				if it.Barcode == barcode {
-					found = true
-					unitPrice = it.UnitPrice
-					isActive = it.IsActive
+					item = &summary.Items[i]
 					break
 				}
 			}
-			if !found {
+			if item == nil {
 				return domain.ErrNotFound
 			}
-			if !isActive {
+			if !item.IsActive {
 				return domain.ErrProductInactive
 			}
-			if err := validateCartOverflow(summary, barcode, unitPrice, int64(quantity)); err != nil {
-				return err
+			// A catalog price increase can require several reductions before checkout fits.
+			if quantity >= item.Quantity {
+				if err := validateCartOverflow(summary, barcode, item.UnitPrice, int64(quantity)); err != nil {
+					return err
+				}
 			}
 		}
 		return s.cartRepo.UpdateItemQuantity(txCtx, cartID, barcode, quantity)

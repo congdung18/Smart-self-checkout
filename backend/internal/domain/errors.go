@@ -14,6 +14,7 @@ var (
 	ErrCartCheckedOut         = errors.New("cart already checked out")
 	ErrProductNotFound        = errors.New("product not found")
 	ErrProductInactive        = errors.New("product is inactive")
+	ErrReservedBarcode        = errors.New("barcode format reserved for exit QR")
 	ErrOrderNotFound          = errors.New("order not found")
 	ErrOrderExpired           = errors.New("order payment session expired")
 	ErrOrderAlreadyPaid       = errors.New("order is already paid")

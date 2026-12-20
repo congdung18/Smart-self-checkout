@@ -96,6 +96,23 @@ func TestPostgres_ExitMixedConcurrentBatches(t *testing.T) {
 	checkConfirmed(requestExit(f.api, exitPath+"verify", f.key(), map[string]string{"action": "start", "exit_qr_payload": f.qr}))
 }
 
+func TestPostgres_ExitRejectReceiptAsBarcode(t *testing.T) {
+	f := setupExit(t)
+	other := setupExit(t)
+	key := f.key()
+	token := f.start(key)
+	for _, qr := range []string{f.qr, " \t" + other.qr + "\n"} {
+		rec := f.finish(key, token, f.barcode, qr)
+		if strings.Contains(rec.Body.String(), strings.TrimSpace(qr)) {
+			t.Error("receipt echoed in response")
+		}
+		f.assertAttempts(t, 0, 0)
+		checkExit(t, rec, 400, "INVALID_REQUEST")
+	}
+	checkExit(t, f.finish(key, token, f.barcode, f.barcode), 201, "")
+	f.assertAttempts(t, 1, 1)
+}
+
 func TestPostgres_ExitSessionPrivacy(t *testing.T) {
 	f := setupExit(t)
 	var logs bytes.Buffer

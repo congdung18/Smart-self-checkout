@@ -22,6 +22,14 @@ func main() {
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("Configuration validation failed: %v", err)
 	}
+	var vietqrOpts []vietqr.GeneratorOption
+	if cfg.VietQRBaseURL != "" {
+		vietqrOpts = append(vietqrOpts, vietqr.WithBaseURL(cfg.VietQRBaseURL))
+	}
+	vietqrAdapter := vietqr.NewGenerator(cfg.VietQRBankID, cfg.VietQRAccountNo, cfg.VietQRAccountName, vietqrOpts...)
+	if err := vietqrAdapter.Validate(); err != nil {
+		log.Fatalf("Configuration validation failed: %v", err)
+	}
 	log.Printf("Starting Smart Self-Checkout Backend (%s) [Env: %s]...", config.ApplicationPhase, cfg.Env)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -55,14 +63,7 @@ func main() {
 	orderRepo := postgres.NewOrderRepository(pool)
 	paymentRepo := postgres.NewPaymentRepository(pool)
 
-	// 3. Adapters
-	var vietqrOpts []vietqr.GeneratorOption
-	if cfg.VietQRBaseURL != "" {
-		vietqrOpts = append(vietqrOpts, vietqr.WithBaseURL(cfg.VietQRBaseURL))
-	}
-	vietqrAdapter := vietqr.NewGenerator(cfg.VietQRBankID, cfg.VietQRAccountNo, cfg.VietQRAccountName, vietqrOpts...)
-
-	// 4. Services (Configured via Functional Options)
+	// 3. Services (Configured via Functional Options)
 	cartService := service.NewCartService(
 		cartRepo,
 		productRepo,
@@ -95,7 +96,7 @@ func main() {
 		orderOpts...,
 	)
 
-	// 5. TTL Background Worker
+	// 4. TTL Background Worker
 	ttlWorker := service.NewTTLWorker(
 		orderRepo,
 		cfg.TTLSweepInterval,
@@ -103,7 +104,7 @@ func main() {
 	)
 	ttlWorker.Start(ctx)
 
-	// 6. Handlers & Router (Decoupled with Interfaces & Router Options)
+	// 5. Handlers & Router (Decoupled with Interfaces & Router Options)
 	cartHandler := handler.NewCartHandler(cartService)
 	orderHandler := handler.NewOrderHandler(orderService)
 	webhookHandler := handler.NewWebhookHandler(paymentService)

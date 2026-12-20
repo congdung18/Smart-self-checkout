@@ -82,6 +82,7 @@ func MapDomainError(w http.ResponseWriter, err error) {
 	case errors.Is(err, domain.ErrCartEmpty),
 		errors.Is(err, domain.ErrCartItemLimit),
 		errors.Is(err, domain.ErrProductInactive),
+		errors.Is(err, domain.ErrReservedBarcode),
 		errors.Is(err, domain.ErrCartAbandoned),
 		errors.Is(err, domain.ErrCartCheckedOut),
 		errors.Is(err, domain.ErrInvalidAmount),
