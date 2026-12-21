@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"smart-self-checkout/internal/domain"
 	handler "smart-self-checkout/internal/handler/http"
 	"smart-self-checkout/internal/repository/postgres"
@@ -122,6 +124,32 @@ func (f *exitFixture) finish(key, token string, codes ...string) *httptest.Respo
 }
 func (f *exitFixture) preview(qr string) *httptest.ResponseRecorder {
 	return requestExit(f.api, exitPath+"preview", "", map[string]string{"exit_qr_payload": qr})
+}
+
+func TestPostgres_ExitProductsNoActiveItems(t *testing.T) {
+	// Keep the fixture and the HTTP request on the same session-local catalog.
+	cfg := openTestPool(t).Config()
+	cfg.MinConns, cfg.MaxConns = 1, 1
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(context.Background(), "CREATE TEMP TABLE products (LIKE public.products INCLUDING DEFAULTS)"); err != nil {
+		t.Fatal(err)
+	}
+	e := newTestEnv(t, pool)
+	e.insertProduct(100, 10, false)
+	api := exitRouter(e, 500, 3*time.Second)
+	rec := requestExit(api, exitPath+"products", "", nil)
+	checkExit(t, rec, http.StatusOK, "")
+	var catalog struct{ Items []domain.ExitProduct }
+	if err := json.Unmarshal(rec.Body.Bytes(), &catalog); err != nil {
+		t.Fatal(err)
+	}
+	if catalog.Items == nil || len(catalog.Items) != 0 {
+		t.Fatalf("expected an empty items array, got %s", rec.Body)
+	}
 }
 
 func TestPostgres_ExitRescanAndReplay(t *testing.T) {
