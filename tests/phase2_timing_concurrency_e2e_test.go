@@ -1,8 +1,10 @@
 package tests_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"sync"
@@ -120,7 +122,7 @@ func TestP2_Timing_02_FinishAtOrAfterDeadlineReturns410(t *testing.T) {
 
 	if env.DB != nil {
 		// Sleep until ~500ms before finish_by so the FOR UPDATE lock hold stays well under EXIT_TX_TIMEOUT_SECONDS
-		// while giving enough margin to dispatch finish before finish_by.
+		// while giving enough margin to prove finish blocks on the lock before finish_by.
 		if remaining > 600*time.Millisecond {
 			time.Sleep(remaining - 500*time.Millisecond)
 			remaining = time.Until(sOut.FinishBy)
@@ -131,18 +133,84 @@ func TestP2_Timing_02_FinishAtOrAfterDeadlineReturns410(t *testing.T) {
 		defer cancel()
 		tx, err := env.DB.Begin(ctx)
 		require.NoError(t, err)
-		var lockedID string
-		require.NoError(t, tx.QueryRow(ctx, `SELECT id FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&lockedID))
-
-		go func() {
-			time.Sleep(remaining + 150*time.Millisecond)
+		defer func() {
 			_ = tx.Rollback(context.Background())
 		}()
 
-		require.True(t, time.Now().Before(sOut.FinishBy), "finish request must be dispatched before finish_by")
-		fResp, fRaw, _ := env.exitFinish(t, sOut.ScanToken, []string{"89345601"}, key)
+		var lockedID string
+		var holderPID int32
+		require.NoError(t, tx.QueryRow(ctx, `SELECT id, pg_backend_pid() FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&lockedID, &holderPID))
+
+		finishBody, err := json.Marshal(ExitVerifyFinishRequest{
+			Action:          "finish",
+			ScanToken:       sOut.ScanToken,
+			ScannedBarcodes: []string{"89345601"},
+		})
+		require.NoError(t, err)
+
+		type finishOutcome struct {
+			resp *http.Response
+			raw  []byte
+			err  error
+		}
+		doneCh := make(chan finishOutcome, 1)
+		go func() {
+			req, reqErr := http.NewRequest(http.MethodPost, env.BaseURL+"/exit-simulator/verify", bytes.NewReader(finishBody))
+			if reqErr != nil {
+				doneCh <- finishOutcome{err: reqErr}
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", key)
+			resp, doErr := env.Client.Do(req)
+			if doErr != nil {
+				doneCh <- finishOutcome{err: doErr}
+				return
+			}
+			raw, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			doneCh <- finishOutcome{resp: resp, raw: raw, err: readErr}
+		}()
+
+		blockedBeforeDeadline := false
+		for time.Now().Before(sOut.FinishBy) {
+			select {
+			case early := <-doneCh:
+				status := 0
+				if early.resp != nil {
+					status = early.resp.StatusCode
+				}
+				t.Fatalf("finish returned before lock was released: err=%v status=%d body=%s", early.err, status, string(early.raw))
+			default:
+			}
+			var blocked, beforeDeadline bool
+			err := env.DB.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+				), clock_timestamp() < $2
+			`, holderPID, sOut.FinishBy).Scan(&blocked, &beforeDeadline)
+			require.NoError(t, err)
+			if blocked && beforeDeadline {
+				blockedBeforeDeadline = true
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		require.True(t, blockedBeforeDeadline, "finish must block on FOR UPDATE lock before finish_by")
+
+		if wait := time.Until(sOut.FinishBy.Add(150 * time.Millisecond)); wait > 0 {
+			time.Sleep(wait)
+		}
+		require.NoError(t, tx.Rollback(ctx))
+
+		outcome := <-doneCh
+		require.NoError(t, outcome.err)
 		require.False(t, time.Now().Before(sOut.FinishBy), "finish must wait on FOR UPDATE lock past finish_by")
-		assertExitError(t, fResp, fRaw, http.StatusGone, "SCAN_DEADLINE_EXCEEDED", false)
+		assertExitError(t, outcome.resp, outcome.raw, http.StatusGone, "SCAN_DEADLINE_EXCEEDED", false)
+
+		var attempts int
+		require.NoError(t, env.DB.QueryRow(ctx, `SELECT COUNT(*) FROM exit_scan_attempts WHERE order_id = $1`, orderID).Scan(&attempts))
+		require.Equal(t, 0, attempts, "410 SCAN_DEADLINE_EXCEEDED must write 0 rows to exit_scan_attempts")
 		return
 	}
 
