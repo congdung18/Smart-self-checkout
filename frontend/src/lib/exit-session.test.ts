@@ -896,3 +896,42 @@ test('a slow preview needs a clock check when the catalog arrives inside the exp
   expect(api.preview).toHaveBeenCalledTimes(1);
   expect(api.serverTime).toHaveBeenCalledTimes(1);
 });
+
+test.each(['add', 'edit', 'start', 'timer'])(
+  'expiry blocks %s on the reloaded belt even when background timers were delayed',
+  async (action) => {
+    jest.useFakeTimers();
+    const { session, api, scan, state, storage } = setup();
+    api.finish.mockResolvedValueOnce(mismatch);
+    await session.preview('receipt');
+    await scan(['B']);
+    await session.rescan();
+    session.add('A');
+    jest.advanceTimersByTime(10000);
+    if (action === 'timer') session.checkLoading();
+    if (action === 'add') await session.add('A');
+    if (action === 'edit') await session.edit('3', 'remove');
+    if (action === 'start') await session.start();
+    expect(state()).toMatchObject({
+      phase: 'IDLE',
+      message: expect.stringContaining('hết hạn'),
+    });
+    expect(storage.read()).toBeNull();
+    expect(api.start).toHaveBeenCalledTimes(1);
+    expect(api.finish).toHaveBeenCalledTimes(1);
+  },
+);
+
+test('the loading timer cannot cancel a scan already accepted by the server', async () => {
+  jest.useFakeTimers();
+  const { session, api, state } = setup();
+  await session.preview('receipt');
+  session.add('A');
+  await session.start();
+  jest.advanceTimersByTime(11000);
+  session.checkLoading();
+  session.readUnit('1');
+  await session.cleared('1');
+  expect(state().phase).toBe('OPEN');
+  expect(api.finish).toHaveBeenCalledTimes(1);
+});
