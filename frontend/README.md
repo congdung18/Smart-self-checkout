@@ -41,7 +41,7 @@ Chỉ bật simulator trong môi trường phát triển. Áp dụng migration 0
 
 Chạy cùng phiên bản Go API và Expo Web để trình duyệt đọc được header `X-Exit-Max-Scan-Items` khi xác thực và bắt đầu quét. API lấy số lớn hơn giữa `EXIT_MAX_SCAN_ITEMS` và tổng số món đã mua. Mỗi món tính riêng, kể cả mã trùng. Nếu giới hạn giảm trong khi quét, xóa bớt món trên băng chuyền rồi bắt đầu lượt mới. Máy chủ quyết định thời hạn QR.
 
-Triển khai Go API trước Expo Web. Khi bắt đầu quét, trình duyệt tính thời lượng bằng `finish_by` trừ `X-Exit-Scan-Started-At`, sau đó dùng `performance.now()` để trừ thời gian đã trôi qua từ lúc gửi yêu cầu, kể cả khi tạm dừng. Nếu thiếu mốc bắt đầu hoặc thời lượng không hợp lệ, băng chuyền chưa chạy và người dùng có thể thử lại.
+Nên triển khai Go API trước Expo Web. Nếu phiên bản cũ chưa trả `X-Exit-Server-Time` khi xác thực, tab vẫn nhận hóa đơn và dùng giờ của lượt `start` đầu tiên. Trong trường hợp này, trước lượt quét đầu chỉ máy chủ kiểm tra được hạn. Header có giá trị sai định dạng vẫn bị từ chối. Khi bắt đầu quét, trình duyệt tính thời lượng bằng `finish_by` trừ `X-Exit-Scan-Started-At`, sau đó dùng `performance.now()` để trừ thời gian đã trôi qua từ lúc gửi yêu cầu, kể cả khi tạm dừng. Nếu thiếu mốc bắt đầu hoặc thời lượng không hợp lệ, băng chuyền chưa chạy và người dùng có thể thử lại.
 
 Nếu một sản phẩm có mã hoặc tên không hợp lệ, danh mục vẫn hiển thị các sản phẩm còn lại. Mã có dạng Exit QR nhưng ngày không tồn tại vẫn được coi là mã hàng nếu thỏa các điều kiện khác.
 
