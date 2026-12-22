@@ -92,6 +92,7 @@ export function createExitSession(
   const idle = (message?: string, resume?: Resume) =>
     transition({ phase: 'IDLE', message, resume });
   const blocked = () => transition({ phase: 'BLOCKED', message: storageError });
+  let retryClear: { saved?: string; message?: string } | undefined;
   const load = (batch: Batch, message?: string) =>
     transition({
       phase: 'LOADING',
@@ -117,9 +118,16 @@ export function createExitSession(
   }
 
   function restore() {
+    const removal = current().phase === 'BLOCKED' ? retryClear : undefined;
     stop();
     try {
       const saved = storage.read();
+      retryClear = undefined;
+      if (
+        removal &&
+        (!removal.saved || removal.saved === JSON.stringify(saved))
+      )
+        return clearSession(removal.message);
       if (!saved) return idle();
       if (saved.state === 'RESCAN') return resumeRescan(saved.order_id);
       if (saved.state === 'OPEN')
@@ -146,10 +154,18 @@ export function createExitSession(
   }
 
   function clearSession(message?: string) {
+    retryClear = undefined;
     try {
       storage.clear();
       idle(message);
     } catch {
+      // Retry the failed removal, not a restore of the cancelled receipt.
+      retryClear = { message };
+      try {
+        retryClear.saved = JSON.stringify(storage.read());
+      } catch {
+        // Both operations can be unavailable until storage access returns.
+      }
       blocked();
     }
   }

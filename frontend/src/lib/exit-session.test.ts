@@ -816,3 +816,36 @@ test('finish retries keep the original QR expiry until rescan', async () => {
   });
   expect(storage.read()).toBeNull();
 });
+
+test('retry after a failed cancellation removes the old RESCAN instead of restoring it', async () => {
+  const { session, storage, state } = setup();
+  storage.save({ state: 'RESCAN', order_id: 'order' });
+  await session.restore();
+  storage.clear.mockImplementationOnce(() => {
+    throw Error('temporary');
+  });
+  session.reset();
+  expect(state().phase).toBe('BLOCKED');
+  await session.restore();
+  expect(storage.clear).toHaveBeenCalledTimes(2);
+  expect(storage.read()).toBeNull();
+  expect(state()).toMatchObject({ phase: 'IDLE', resume: undefined });
+});
+
+test('a newer storage entry survives a retry of an earlier removal', async () => {
+  const { session, storage, state } = setup();
+  storage.save({ state: 'RESCAN', order_id: 'order' });
+  await session.restore();
+  storage.clear.mockImplementationOnce(() => {
+    throw Error('temporary');
+  });
+  session.reset();
+  storage.save({ state: 'OPEN', attempt_id: 'new' });
+  await session.restore();
+  expect(state()).toMatchObject({
+    phase: 'OPEN',
+    attempt: 'new',
+    restored: true,
+  });
+  expect(storage.clear).toHaveBeenCalledTimes(1);
+});
