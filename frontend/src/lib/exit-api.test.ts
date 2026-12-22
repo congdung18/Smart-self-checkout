@@ -105,7 +105,7 @@ test('the clock probe sends no QR, order or idempotency key', async () => {
 });
 
 test.each([null, 'invalid'])(
-  'rejects an unusable server clock header (%s)',
+  'only a legacy preview may omit the clock header (%s)',
   async (value) => {
     const headers = new Headers({ 'X-Exit-Max-Scan-Items': '2' });
     if (value !== null) headers.set('X-Exit-Server-Time', value);
@@ -115,9 +115,16 @@ test.each([null, 'invalid'])(
         data: { order_id: 'order', exit_expires_at: new Date().toISOString() },
       })
       .mockResolvedValueOnce({ headers, data: null });
-    await expect(exitApi.preview('receipt')).rejects.toBeInstanceOf(
-      InvalidExitResponse,
-    );
+    if (value === null) {
+      expect(await exitApi.preview('receipt')).toMatchObject({
+        order: 'order',
+        serverTime: undefined,
+      });
+    } else {
+      await expect(exitApi.preview('receipt')).rejects.toBeInstanceOf(
+        InvalidExitResponse,
+      );
+    }
     await expect(exitApi.serverTime()).rejects.toBeInstanceOf(
       InvalidExitResponse,
     );

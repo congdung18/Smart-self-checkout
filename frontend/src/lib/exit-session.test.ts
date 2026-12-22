@@ -981,3 +981,28 @@ test('moving the wall clock forward alone never expires a valid QR', async () =>
   });
   expect(api.serverTime).toHaveBeenCalledTimes(2);
 });
+
+test('legacy preview accepts a valid receipt and uses the signed start time for expiry', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, expires, scan, storage } = setup();
+  api.preview.mockResolvedValueOnce({
+    order: 'order',
+    expires,
+    serverTime: undefined,
+    maxItems: 10,
+  });
+  api.finish.mockResolvedValueOnce(mismatch);
+  jest.setSystemTime(expires + 120000);
+  await session.preview('receipt');
+  expect(state().phase).toBe('LOADING');
+  await scan(['B']);
+  expect(state().phase).toBe('MISMATCH');
+  jest.advanceTimersByTime(10000);
+  await session.rescan();
+  expect(state()).toMatchObject({
+    phase: 'IDLE',
+    message: expect.stringContaining('hết hạn'),
+  });
+  expect(storage.read()).toBeNull();
+  expect(api.serverTime).not.toHaveBeenCalled();
+});

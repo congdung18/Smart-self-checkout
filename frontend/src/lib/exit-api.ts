@@ -189,11 +189,12 @@ export const exitApi = {
       },
     );
     const preview = record(data);
+    const clock = headers.get(serverTimeHeader);
     return {
       order: nonempty(preview.order_id),
       expires: timestamp(preview.exit_expires_at),
       maxItems: requiredLimit(headers),
-      serverTime: timestamp(headers.get(serverTimeHeader)),
+      serverTime: clock === null ? undefined : timestamp(clock),
     };
   },
   async products(): Promise<Product[]> {

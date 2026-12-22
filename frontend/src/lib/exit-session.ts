@@ -87,6 +87,9 @@ function withQrDeadline(
 }
 
 function qrStatus(batch: Batch) {
+  // Older backends return a validated preview without a database timestamp.
+  // The first signed start supplies the clock sample on those deployments.
+  if (batch.latestExpiryMs === Infinity) return 'valid';
   const now = performance.now();
   if (now >= batch.latestExpiryMs) return 'expired';
   // A suspended monotonic clock can lag behind the database after sleep.
@@ -228,7 +231,8 @@ export function createExitSession(
     }
     if (current() !== waiting) return;
     const { serverTime, ...receipt } = previewed;
-    const remaining = receipt.expires - serverTime;
+    const remaining =
+      serverTime === undefined ? Infinity : receipt.expires - serverTime;
     const latestExpiryMs = performance.now() + remaining;
     if (resume && receipt.order !== resume.order_id)
       return idle('Hãy dán mã của đúng hóa đơn đang quét.', resume);
@@ -239,7 +243,7 @@ export function createExitSession(
         resume?.scanned_barcodes.map((code) => unitFor(products, code)) ?? [];
       let batch: Batch = {
         receipt: { ...receipt, qr },
-        earliestExpiryMs: sentAtMs + remaining,
+        earliestExpiryMs: serverTime === undefined ? 0 : sentAtMs + remaining,
         wallCheckMs: sentWallMs + remaining,
         latestExpiryMs,
         products,
@@ -329,12 +333,15 @@ export function createExitSession(
     try {
       const key = newId();
       const sentAtMs = performance.now();
+      const sentWallMs = Date.now();
       const { maxItems, startedAt, ...scan } = await api.start(
         batch.receipt.qr,
         key,
       );
       if (current() !== waiting) return;
       const observed = withQrDeadline(batch, startedAt, sentAtMs);
+      if (batch.latestExpiryMs === Infinity)
+        observed.wallCheckMs = sentWallMs + (batch.receipt.expires - startedAt);
       const receipt = { ...batch.receipt, maxItems };
       if (batch.units.length > maxItems) return load({ ...observed, receipt });
       transition({
