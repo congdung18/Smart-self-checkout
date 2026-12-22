@@ -140,6 +140,7 @@ export async function requestWithHeaders(
   method = 'GET',
   body?: unknown,
   key?: string,
+  bearer?: string,
 ): Promise<{ data: unknown; headers: Headers }> {
   if (!config.api) throw Error('Chưa cấu hình EXPO_PUBLIC_API_URL.');
   const controller = new AbortController();
@@ -153,6 +154,7 @@ export async function requestWithHeaders(
       headers: {
         ...(!head && { 'Content-Type': 'application/json' }),
         ...(key ? { 'Idempotency-Key': key } : {}),
+        ...(bearer ? { Authorization: 'Bearer ' + bearer } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });

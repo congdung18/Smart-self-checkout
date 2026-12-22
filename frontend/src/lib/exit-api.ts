@@ -231,13 +231,34 @@ export const exitApi = {
     };
   },
   async finish({ idempotency_key, scan_token, scanned_barcodes }: Pending) {
-    const reply = await request(
+    const { data, headers } = await requestWithHeaders(
       verify,
       'POST',
       { action: 'finish', scan_token, scanned_barcodes },
       idempotency_key,
     );
-    return parseFinish(reply, scanned_barcodes);
+    const result = parseFinish(data, scanned_barcodes);
+    const canCheck = headers
+      .get('Allow')
+      ?.split(',')
+      .some((method) => method.trim() === 'HEAD');
+    return {
+      ...result,
+      ...(!result.matched && canCheck
+        ? {
+            checkRescan: async () => {
+              const response = await requestWithHeaders(
+                verify,
+                'HEAD',
+                undefined,
+                undefined,
+                scan_token,
+              );
+              return timestamp(response.headers.get(serverTimeHeader));
+            },
+          }
+        : {}),
+    };
   },
 };
 

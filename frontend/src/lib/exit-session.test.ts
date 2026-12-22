@@ -1051,3 +1051,52 @@ test('a failed shared claim leaves the original finish retryable', async () => {
   expect(state()).toMatchObject({ phase: 'OPEN', restored: false });
   expect(api.finish.mock.calls[0]).toEqual(api.finish.mock.calls[1]);
 });
+
+test.each([
+  [409, 'EXIT_ALREADY_CONFIRMED'],
+  [410, 'EXIT_QR_EXPIRED'],
+] as const)(
+  'the server can terminate a cached rescan with %i',
+  async (status, code) => {
+    const { session, api, state, scan, storage } = setup();
+    const checkRescan = jest
+      .fn<() => Promise<number>>()
+      .mockRejectedValueOnce(
+        new ApiError(
+          status,
+          undefined,
+          undefined,
+          new Headers({ 'X-Exit-Error': code }),
+        ),
+      );
+    api.finish.mockResolvedValueOnce({ ...mismatch, checkRescan });
+    await session.preview('receipt');
+    await scan(['B']);
+    await session.rescan();
+    expect(state().phase).toBe('IDLE');
+    expect(storage.read()).toBeNull();
+    expect(checkRescan).toHaveBeenCalledTimes(1);
+    expect(api.preview).toHaveBeenCalledTimes(1);
+    expect(api.start).toHaveBeenCalledTimes(1);
+  },
+);
+
+test('a failed eligibility check keeps the receipt until retry, including an unverified 409', async () => {
+  const { session, api, state, scan, storage } = setup();
+  const checkRescan = jest
+    .fn<() => Promise<number>>()
+    .mockRejectedValueOnce(new ApiError(503))
+    .mockRejectedValueOnce(new ApiError(409))
+    .mockImplementationOnce(async () => Date.now());
+  api.finish.mockResolvedValueOnce({ ...mismatch, checkRescan });
+  await session.preview('receipt');
+  await scan(['B']);
+  for (let i = 0; i < 2; i++) {
+    await session.rescan();
+    expect(state().phase).toBe('MISMATCH');
+    expect(storage.read()).toEqual({ state: 'RESCAN', order_id: 'order' });
+  }
+  await session.rescan();
+  expect(state()).toMatchObject({ phase: 'LOADING', units: [] });
+  expect(api.preview).toHaveBeenCalledTimes(1);
+});

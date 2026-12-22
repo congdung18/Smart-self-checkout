@@ -72,6 +72,30 @@ func (s *ExitService) ServerTime(ctx context.Context) (time.Time, error) {
 	return s.repo.ServerTime(ctx)
 }
 
+// RescanTime reads current eligibility only. A recorded mismatch can still
+// be replayed after a different scan confirms the same order.
+func (s *ExitService) RescanTime(ctx context.Context, token string) (time.Time, error) {
+	claims, err := exitqr.VerifyScanToken(token, s.cfg.SigningSecret)
+	if err != nil {
+		return time.Time{}, domain.ErrExitRequest
+	}
+	if claims.StoreID != s.cfg.StoreID {
+		return time.Time{}, domain.ErrExitStore
+	}
+	order, err := s.paidOrder(ctx, claims.OrderID, false)
+	if err != nil {
+		return time.Time{}, err
+	}
+	now, err := s.available(ctx, claims.OrderID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !now.Before(order.PaidAt.Add(s.cfg.QRTTL)) {
+		return time.Time{}, domain.ErrExitExpired
+	}
+	return now, nil
+}
+
 func (s *ExitService) Preview(ctx context.Context, qr string) (*domain.ExitPreview, error) {
 	id, paidAt, err := exitqr.VerifyExitToken(qr, s.cfg.SigningSecret)
 	if err != nil || strings.ContainsRune(id, 0) {

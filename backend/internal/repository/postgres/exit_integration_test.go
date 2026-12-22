@@ -536,3 +536,55 @@ func TestPostgres_ExitConcurrentFinish(t *testing.T) {
 		})
 	}
 }
+
+func (f *exitFixture) rescan(token string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodHead, exitPath+"verify", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	f.api.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestPostgres_ExitRescanChecksCurrentOrder(t *testing.T) {
+	f := setupExit(t)
+	if rec := f.rescan(""); rec.Code != http.StatusBadRequest {
+		t.Fatal("missing scan token accepted")
+	}
+	key := f.key()
+	token := f.start(key)
+	mismatch := f.finish(key, token, f.barcode)
+	checkExit(t, mismatch, 201, "")
+	if !strings.Contains(mismatch.Header().Get("Allow"), "HEAD") {
+		t.Fatal("missing status capability")
+	}
+	rec := f.rescan(token)
+	if rec.Code != 200 || rec.Body.Len() != 0 || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("missing fresh eligibility check")
+	}
+	if _, err := time.Parse(time.RFC3339Nano, rec.Header().Get("X-Exit-Server-Time")); err != nil {
+		t.Fatal(err)
+	}
+	winner := f.key()
+	checkExit(t, f.finish(winner, f.start(winner), f.barcode, f.barcode), 201, "")
+	rec = f.rescan(token)
+	if rec.Code != 409 || rec.Header().Get("X-Exit-Error") != "EXIT_ALREADY_CONFIRMED" || rec.Body.Len() != 0 {
+		t.Fatal("another tab already confirmed the receipt")
+	}
+	var count int
+	if err := f.pool.QueryRow(context.Background(), "SELECT count(*) FROM exit_scan_attempts WHERE order_id=$1", f.id).Scan(&count); err != nil || count != 2 {
+		t.Fatal("rescan wrote an attempt")
+	}
+}
+
+func TestPostgres_ExitRescanExpired(t *testing.T) {
+	f := setupExit(t)
+	key := f.key()
+	token := f.start(key)
+	checkExit(t, f.finish(key, token, f.barcode), 201, "")
+	if _, err := f.pool.Exec(context.Background(), "UPDATE orders SET paid_at=clock_timestamp()-interval '31 minutes' WHERE id=$1", f.id); err != nil {
+		t.Fatal(err)
+	}
+	if rec := f.rescan(token); rec.Code != 410 || rec.Header().Get("X-Exit-Error") != "EXIT_QR_EXPIRED" {
+		t.Fatal("rescan allowed after expiry")
+	}
+}

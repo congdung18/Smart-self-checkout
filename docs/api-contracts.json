@@ -374,6 +374,7 @@
     }
   ],
   "exitSimulator": {
+    "rescan": "Khi Allow của verify có HEAD, dùng HEAD /exit-simulator/verify với Authorization: Bearer <scan_token> để kiểm tra lại hóa đơn trước khi nạp lại. Không gửi QR, không tạo lượt mới. Phản hồi không có body và không được cache. HTTP 200 trả X-Exit-Server-Time. X-Exit-Error nhận EXIT_ALREADY_CONFIRMED (409) hoặc EXIT_QR_EXPIRED (410).",
     "serverTimeHeader": "POST /exit-simulator/preview và HEAD /exit-simulator/products trả X-Exit-Server-Time (RFC3339 UTC) từ đồng hồ PostgreSQL khi thành công. Cả hai dùng Cache-Control: no-store và cho phép trình duyệt đọc header. HEAD trả 200 không có body, không cần QR và chỉ dùng khi chưa xác định được hạn lúc quét lại.",
     "scanStartHeader": "Khi start thành công, X-Exit-Scan-Started-At trả thời điểm bắt đầu (RFC3339 UTC) đã ký trong scan_token. Access-Control-Expose-Headers cho phép trình duyệt đọc giá trị này để tính thời lượng từ finish_by.",
     "scanLimitHeader": "Preview và start thành công trả X-Exit-Max-Scan-Items theo đơn. Nếu finish vượt giới hạn, HTTP 400 INVALID_REQUEST cũng trả header này để chỉnh lại lô với khóa mới. Trình duyệt đọc được header qua Access-Control-Expose-Headers.",
