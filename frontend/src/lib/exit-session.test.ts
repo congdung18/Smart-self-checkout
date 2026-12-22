@@ -50,7 +50,14 @@ function setup(maxItems = 10) {
     finish: jest.fn<typeof exitApi.finish>().mockResolvedValue(match),
   };
   let serial = 0;
-  const create = () => createExitSession(api, storage, () => String(++serial));
+  const opened = new Set<string>();
+  const claim = jest.fn(async (attempt: string, save: () => boolean) => {
+    if (!save() || opened.has(attempt)) return false;
+    opened.add(attempt);
+    return true;
+  });
+  const create = () =>
+    createExitSession(api, storage, () => String(++serial), claim);
   const session = create();
   session.restore();
   const state = session.store.getState;
@@ -64,7 +71,7 @@ function setup(maxItems = 10) {
       await session.cleared(unit.id);
     }
   }
-  return { session, api, storage, create, state, scan, expires };
+  return { session, api, storage, create, state, scan, expires, claim };
 }
 afterEach(() => {
   jest.useRealTimers();
@@ -1005,4 +1012,42 @@ test('legacy preview accepts a valid receipt and uses the signed start time for 
   });
   expect(storage.read()).toBeNull();
   expect(api.serverTime).not.toHaveBeenCalled();
+});
+
+test('a copied PENDING may recover first but only one tab announces that attempt', async () => {
+  const { session, api, storage, state, claim } = setup();
+  const delayed = Promise.withResolvers<typeof match>();
+  api.finish.mockReturnValueOnce(delayed.promise);
+  await session.preview('receipt');
+  session.add('A');
+  await session.start();
+  session.readUnit('1');
+  const original = session.cleared('1');
+  const copy = setup();
+  copy.storage.save(storage.read()!);
+  const replay = createExitSession(api, copy.storage, randomId, claim);
+  await replay.restore();
+  delayed.resolve(match);
+  await original;
+  expect(replay.store.getState()).toMatchObject({
+    phase: 'OPEN',
+    restored: false,
+  });
+  expect(state()).toMatchObject({ phase: 'OPEN', restored: true });
+  expect(storage.read()).toEqual(copy.storage.read());
+  expect(api.finish.mock.calls[1][0]).toMatchObject(
+    api.finish.mock.calls[0][0],
+  );
+});
+
+test('a failed shared claim leaves the original finish retryable', async () => {
+  const { session, state, api, storage, claim, scan } = setup();
+  claim.mockRejectedValueOnce(Error('temporarily unavailable'));
+  await session.preview('receipt');
+  await scan(['A']);
+  expect(state().phase).toBe('RETRY_FINISH');
+  expect(storage.read()?.state).toBe('PENDING');
+  await session.retryFinish();
+  expect(state()).toMatchObject({ phase: 'OPEN', restored: false });
+  expect(api.finish.mock.calls[0]).toEqual(api.finish.mock.calls[1]);
 });
