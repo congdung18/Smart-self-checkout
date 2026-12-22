@@ -81,6 +81,15 @@ function withQrDeadline(
   };
 }
 
+function qrStatus(batch: Batch) {
+  const now = performance.now();
+  if (now >= batch.latestExpiryMs) return 'expired';
+  if (now < batch.earliestExpiryMs) return 'valid';
+  return 'uncertain';
+}
+
+const checkFailed = 'Chưa xác định được hạn mã ra cổng. Hãy thử lại.';
+
 export function createExitSession(
   api = exitApi,
   storage = exitStorage,
@@ -170,6 +179,14 @@ export function createExitSession(
     }
   }
 
+  async function refreshClock(batch: Batch) {
+    const sentAtMs = performance.now();
+    const serverTime = await api.serverTime().catch(() => undefined);
+    return serverTime === undefined
+      ? batch
+      : withQrDeadline(batch, serverTime, sentAtMs);
+  }
+
   async function preview(input: string) {
     const qr = input.trim();
     const state = current();
@@ -198,13 +215,22 @@ export function createExitSession(
       if (current() !== waiting) return;
       const units =
         resume?.scanned_barcodes.map((code) => unitFor(products, code)) ?? [];
-      load({
+      let batch: Batch = {
         receipt: { ...receipt, qr },
         earliestExpiryMs: sentAtMs + remaining,
         latestExpiryMs,
         products,
         units,
-      });
+      };
+      // The catalog can finish loading after the validated receipt expires.
+      if (qrStatus(batch) === 'uncertain') {
+        batch = await refreshClock(batch);
+        if (current() !== waiting) return;
+      }
+      const status = qrStatus(batch);
+      if (status === 'expired') return clearSession(expiredQRMessage);
+      if (status === 'uncertain') return idle(checkFailed, resume);
+      load(batch);
     } catch (error) {
       if (current() === waiting) idle(exitError(error), resume);
     }
@@ -410,27 +436,16 @@ export function createExitSession(
     if (result.phase !== 'MISMATCH' || result.checkingExpiry) return;
     if (!result.batch) return resumeRescan(result.order);
     let batch = result.batch;
-    let now = performance.now();
-    // A fresh clock sample is needed only inside the uncertainty interval.
-    if (now >= batch.earliestExpiryMs && now < batch.latestExpiryMs) {
+    if (qrStatus(batch) === 'uncertain') {
       const waiting = { ...result, checkingExpiry: true, message: undefined };
       transition(waiting);
-      const sentAtMs = performance.now();
-      const serverTime = await api.serverTime().catch(() => undefined);
+      batch = await refreshClock(batch);
       if (current() !== waiting) return;
-      if (serverTime !== undefined)
-        batch = withQrDeadline(batch, serverTime, sentAtMs);
-      now = performance.now();
     }
-
-    if (now >= batch.latestExpiryMs) return clearSession(expiredQRMessage);
-    if (now < batch.earliestExpiryMs) return load({ ...batch, units: [] });
-    // A failed or delayed probe is not proof that the QR is still valid.
-    transition({
-      ...result,
-      batch,
-      message: 'Chưa xác định được hạn mã ra cổng. Hãy thử quét lại hàng hóa.',
-    });
+    const status = qrStatus(batch);
+    if (status === 'expired') return clearSession(expiredQRMessage);
+    if (status === 'valid') return load({ ...batch, units: [] });
+    transition({ ...result, batch, message: checkFailed });
   }
   return {
     store,
