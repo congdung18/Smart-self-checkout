@@ -1100,3 +1100,67 @@ test('a failed eligibility check keeps the receipt until retry, including an unv
   expect(state()).toMatchObject({ phase: 'LOADING', units: [] });
   expect(api.preview).toHaveBeenCalledTimes(1);
 });
+
+test.each([false, true])(
+  'lost mismatch followed by another checkout cannot reload the order (refresh=%s)',
+  async (reload) => {
+    jest.useFakeTimers();
+    const { session, api, scan, storage, create } = setup();
+    const checkRescan = jest
+      .fn<() => Promise<number>>()
+      .mockRejectedValueOnce(
+        new ApiError(
+          409,
+          undefined,
+          undefined,
+          new Headers({ 'X-Exit-Error': 'EXIT_ALREADY_CONFIRMED' }),
+        ),
+      );
+    api.finish
+      .mockRejectedValueOnce(Error('lost reply'))
+      .mockResolvedValueOnce({ ...mismatch, checkRescan });
+    await session.preview('receipt');
+    await scan(['B']);
+    expect(storage.read()?.state).toBe('PENDING');
+    const active = reload ? create() : session;
+    if (reload) {
+      session.stop();
+      await active.restore();
+    } else await jest.runOnlyPendingTimersAsync();
+    expect(api.finish.mock.calls[1][0]).toMatchObject(
+      api.finish.mock.calls[0][0],
+    );
+    expect(active.store.getState().phase).toBe('MISMATCH');
+    await active.rescan();
+    expect(active.store.getState()).toMatchObject({
+      phase: 'IDLE',
+      resume: undefined,
+      message: expect.stringContaining('đã qua cổng'),
+    });
+    expect(storage.read()).toBeNull();
+    expect(api.preview).toHaveBeenCalledTimes(1);
+    expect(api.finish).toHaveBeenCalledTimes(2);
+  },
+);
+
+test('valid recovered mismatch still asks for its own receipt after a status check', async () => {
+  const { session, api, scan, create, storage } = setup();
+  const checkRescan = jest
+    .fn<() => Promise<number>>()
+    .mockResolvedValue(Date.now());
+  api.finish
+    .mockRejectedValueOnce(new ApiError(404))
+    .mockResolvedValueOnce({ ...mismatch, checkRescan });
+  await session.preview('receipt');
+  await scan(['B']);
+  session.stop();
+  const restored = create();
+  await restored.restore();
+  await restored.rescan();
+  expect(checkRescan).toHaveBeenCalledTimes(1);
+  expect(restored.store.getState()).toMatchObject({
+    phase: 'IDLE',
+    resume: { order_id: 'order' },
+  });
+  expect(storage.read()).toEqual({ state: 'RESCAN', order_id: 'order' });
+});

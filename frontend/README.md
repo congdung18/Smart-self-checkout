@@ -51,7 +51,11 @@ Nếu sau khi tải lại, máy chủ báo vượt số món, dán lại mã c�
 
 Khi hàng hóa sai lệch, tab chỉ lưu trạng thái `RESCAN` và `order_id`. Lần `preview` đầu tiên trả giờ PostgreSQL trong header `X-Exit-Server-Time`. Trình duyệt dùng `performance.now()` lúc gửi và nhận để tính khoảng thời gian QR có thể hết hạn. Mốc `X-Exit-Scan-Started-At` thu hẹp khoảng này. Vì `finish` có thể trả lại kết quả đã lưu, `checked_at` chỉ giúp xác định thời điểm hết hạn muộn nhất.
 
-Khi chọn **Quét lại hàng hóa**, tab kết thúc phiên nếu QR đã hết hạn hoặc trả về lô trống nếu QR còn hạn. Chỉ khi chưa xác định được do độ trễ, tab dùng `HEAD /exit-simulator/products` để lấy giờ PostgreSQL mới. Yêu cầu này không gửi QR, tải danh mục hay tạo lượt quét. Nếu chưa xác định được hạn sau lần kiểm tra, tab giữ màn hình sai lệch để bạn thử lại hoặc hủy phiên. Máy chủ vẫn kiểm tra hạn khi bắt đầu lượt mới.
+Khi chọn **Quét lại hàng hóa**, nếu máy chủ hỗ trợ `HEAD /exit-simulator/verify`, tab dùng token lượt quét để kiểm tra hóa đơn còn hạn và chưa qua cổng. Cả lần gửi lại `finish` cũng dùng cách kiểm tra này vì kết quả sai lệch cũ vẫn được trả nguyên vẹn sau khi tab khác đã xác nhận. Yêu cầu không gửi QR, không tạo lượt mới và không gọi lại `preview`. Khi mất mạng, tab giữ kết quả sai lệch để thử lại hoặc hủy phiên.
+
+Trong lúc tải danh mục và nạp hàng, tab kiểm tra hạn trước khi nhận món. Khi đồng hồ có thể bị tạm dừng, tab lấy lại giờ PostgreSQL qua `HEAD /exit-simulator/products`. Giờ máy khách chỉ giúp nhận biết lúc cần kiểm tra. Một lượt đã được máy chủ duyệt vẫn có thể hoàn tất sau hạn QR, trước `finish_by`.
+
+Các tab cùng nguồn và cùng vùng lưu trữ của trình duyệt dùng một giao dịch IndexedDB để thông báo mở cổng duy nhất cho mỗi `attempt_id`. Cơ sở dữ liệu này chỉ giữ mã lượt đã thông báo. Nếu tab khác đã nhận cùng kết quả thì tab hiện tại chỉ hiển thị xác nhận. Khi thao tác lưu thất bại, kiểm tra quyền lưu trữ rồi thử lại.
 
 Sau khi tải lại trang, dán mã của cùng hóa đơn hoặc chọn **Hủy phiên** để chuyển sang đơn khác. Nếu preview xác nhận đúng hóa đơn đã qua cổng hoặc hết hạn, ứng dụng xóa phiên và cho phép nhập hóa đơn mới. Dán nhầm mã của đơn khác hoặc gặp lỗi mạng vẫn giữ phiên cũ.
 
