@@ -849,3 +849,50 @@ test('a newer storage entry survives a retry of an earlier removal', async () =>
   });
   expect(storage.clear).toHaveBeenCalledTimes(1);
 });
+
+test.each([false, true])(
+  'the QR can expire while the catalog loads (restoring=%s)',
+  async (restoring) => {
+    jest.useFakeTimers();
+    const { session, api, state, storage } = setup();
+    if (restoring) {
+      storage.save({ state: 'RESCAN', order_id: 'order' });
+      await session.restore();
+    }
+    const catalog =
+      Promise.withResolvers<Awaited<ReturnType<typeof api.products>>>();
+    api.products.mockReturnValueOnce(catalog.promise);
+    const loading = session.preview('receipt');
+    await Promise.resolve();
+    expect(api.products).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(10000);
+    catalog.resolve([]);
+    await loading;
+    expect(state()).toMatchObject({
+      phase: 'IDLE',
+      message: expect.stringContaining('hết hạn'),
+      resume: undefined,
+    });
+    expect(storage.read()).toBeNull();
+    expect(api.preview).toHaveBeenCalledTimes(1);
+    expect(api.start).not.toHaveBeenCalled();
+  },
+);
+
+test('a slow preview needs a clock check when the catalog arrives inside the expiry window', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, expires } = setup();
+  const serverTime = Date.now();
+  api.preview.mockImplementationOnce(async () => {
+    jest.advanceTimersByTime(10500);
+    return { order: 'order', expires, serverTime, maxItems: 1 };
+  });
+  api.serverTime.mockResolvedValueOnce(expires + 500);
+  await session.preview('receipt');
+  expect(state()).toMatchObject({
+    phase: 'IDLE',
+    message: expect.stringContaining('hết hạn'),
+  });
+  expect(api.preview).toHaveBeenCalledTimes(1);
+  expect(api.serverTime).toHaveBeenCalledTimes(1);
+});
