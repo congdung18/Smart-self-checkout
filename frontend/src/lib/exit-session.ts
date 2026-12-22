@@ -23,6 +23,7 @@ type Batch = {
   units: Unit[];
   earliestExpiryMs: number;
   latestExpiryMs: number;
+  wallCheckMs: number;
 };
 type Resume = Pick<Pending, 'order_id' | 'scanned_barcodes'>;
 type Scan = Batch & {
@@ -88,7 +89,10 @@ function withQrDeadline(
 function qrStatus(batch: Batch) {
   const now = performance.now();
   if (now >= batch.latestExpiryMs) return 'expired';
-  if (now < batch.earliestExpiryMs) return 'valid';
+  // A suspended monotonic clock can lag behind the database after sleep.
+  // The wall clock can request a fresh sample, but cannot expire a receipt.
+  if (now < batch.earliestExpiryMs && Date.now() < batch.wallCheckMs)
+    return 'valid';
   return 'uncertain';
 }
 
@@ -113,6 +117,7 @@ export function createExitSession(
       receipt: batch.receipt,
       earliestExpiryMs: batch.earliestExpiryMs,
       latestExpiryMs: batch.latestExpiryMs,
+      wallCheckMs: batch.wallCheckMs,
       products: batch.products,
       units: batch.units,
       message,
@@ -187,10 +192,20 @@ export function createExitSession(
 
   async function refreshClock(batch: Batch) {
     const sentAtMs = performance.now();
+    const sentWallMs = Date.now();
     const serverTime = await api.serverTime().catch(() => undefined);
-    return serverTime === undefined
-      ? batch
-      : withQrDeadline(batch, serverTime, sentAtMs);
+    if (serverTime === undefined) return batch;
+    const remaining = batch.receipt.expires - serverTime;
+    // A pre-sleep lower bound can be too late. Only trust the fresh request.
+    return {
+      ...batch,
+      earliestExpiryMs: sentAtMs + remaining,
+      latestExpiryMs: Math.min(
+        batch.latestExpiryMs,
+        performance.now() + remaining,
+      ),
+      wallCheckMs: sentWallMs + remaining,
+    };
   }
 
   async function preview(input: string) {
@@ -201,6 +216,7 @@ export function createExitSession(
     const waiting = { phase: 'PREVIEWING' } as const;
     transition(waiting);
     const sentAtMs = performance.now();
+    const sentWallMs = Date.now();
     let previewed: Awaited<ReturnType<typeof api.preview>>;
     try {
       previewed = await api.preview(qr);
@@ -224,6 +240,7 @@ export function createExitSession(
       let batch: Batch = {
         receipt: { ...receipt, qr },
         earliestExpiryMs: sentAtMs + remaining,
+        wallCheckMs: sentWallMs + remaining,
         latestExpiryMs,
         products,
         units,
@@ -268,8 +285,10 @@ export function createExitSession(
 
   function checkLoading() {
     const batch = current();
-    if (batch.phase === 'LOADING' && qrStatus(batch) === 'expired')
-      clearSession(expiredQRMessage);
+    if (batch.phase !== 'LOADING') return;
+    const status = qrStatus(batch);
+    if (status === 'expired') return clearSession(expiredQRMessage);
+    if (status === 'uncertain') return editBatch((updated) => load(updated));
   }
 
   function add(input: string) {
@@ -370,6 +389,7 @@ export function createExitSession(
       receipt: scan.receipt,
       earliestExpiryMs: scan.earliestExpiryMs,
       latestExpiryMs: scan.latestExpiryMs,
+      wallCheckMs: scan.wallCheckMs,
       products: scan.products,
       units: scan.units,
     });
