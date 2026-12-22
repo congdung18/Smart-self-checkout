@@ -13,6 +13,7 @@ import {
   type Pending,
   type Product,
 } from './exit-api';
+import { claimOpening } from './exit-openings';
 import { CorruptExitEntry, exitStorage } from './exit-storage';
 
 export type Unit = Product & { id: string; unreadable: boolean };
@@ -105,6 +106,7 @@ export function createExitSession(
   api = exitApi,
   storage = exitStorage,
   newId: () => string = uuid.v4,
+  claim = claimOpening,
 ) {
   const store = createStore<ExitState>(() => ({ phase: 'RESTORING' }));
   const current = store.getState;
@@ -477,8 +479,17 @@ export function createExitSession(
       return pause('Máy chủ trả về đơn hàng khác. Cổng vẫn đóng.');
     try {
       if (result.matched) {
-        storage.save({ state: 'OPEN', attempt_id: result.attempt });
-        transition({ phase: 'OPEN', attempt: result.attempt, restored: false });
+        const first = await claim(result.attempt, () => {
+          if (current() !== waiting) return false;
+          storage.save({ state: 'OPEN', attempt_id: result.attempt });
+          return true;
+        });
+        if (current() !== waiting) return;
+        transition({
+          phase: 'OPEN',
+          attempt: result.attempt,
+          restored: !first,
+        });
       } else {
         const rescanBatch = batch && withQrDeadline(batch, result.checkedAt);
         storage.save({ state: 'RESCAN', order_id: result.order });
@@ -490,7 +501,8 @@ export function createExitSession(
         });
       }
     } catch {
-      pause('Không thể cập nhật phiên. Hãy kiểm tra bộ nhớ trình duyệt.');
+      if (current() === waiting)
+        pause('Không thể cập nhật phiên. Hãy kiểm tra bộ nhớ trình duyệt.');
     }
   }
 

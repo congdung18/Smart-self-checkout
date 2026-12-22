@@ -5,6 +5,10 @@ import { exitApi, InvalidExitResponse } from '@/lib/exit-api';
 import { motionDurationMs } from './conveyor';
 import { ExitSimulator } from './simulator';
 
+jest.mock('@/lib/exit-openings', () => ({
+  claimOpening: async (_attempt: string, save: () => boolean) => save(),
+}));
+
 // The first render loads native components lazily when Jest has no transform cache.
 const initialRenderTimeoutMs = 30000;
 
