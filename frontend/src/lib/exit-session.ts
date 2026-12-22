@@ -516,14 +516,17 @@ export function createExitSession(
   async function rescan() {
     const result = current();
     if (result.phase !== 'MISMATCH' || result.checkingExpiry) return;
-    if (!result.batch) return resumeRescan(result.order);
     let batch = result.batch;
-    if (qrStatus(batch) === 'expired') return clearSession(expiredQRMessage);
-    if (result.checkRescan || qrStatus(batch) === 'uncertain') {
+    if (batch && qrStatus(batch) === 'expired')
+      return clearSession(expiredQRMessage);
+    if (result.checkRescan || (batch && qrStatus(batch) === 'uncertain')) {
       const waiting = { ...result, checkingExpiry: true, message: undefined };
       transition(waiting);
       try {
-        batch = await refreshClock(batch, result.checkRescan);
+        // A replay recovered from PENDING still has its signed scan token,
+        // even when the refresh discarded the original QR and batch.
+        if (batch) batch = await refreshClock(batch, result.checkRescan);
+        else await result.checkRescan?.();
       } catch (error) {
         if (current() !== waiting) return;
         if (error instanceof ApiError) {
@@ -533,12 +536,13 @@ export function createExitSession(
           if (error.status === 410 && code === 'EXIT_QR_EXPIRED')
             return clearSession(expiredQRMessage);
         }
-        if (qrStatus(batch) === 'expired')
+        if (batch && qrStatus(batch) === 'expired')
           return clearSession(expiredQRMessage);
         return transition({ ...result, message: checkFailed });
       }
       if (current() !== waiting) return;
     }
+    if (!batch) return resumeRescan(result.order);
     const status = qrStatus(batch);
     if (status === 'expired') return clearSession(expiredQRMessage);
     if (status === 'valid') return load({ ...batch, units: [] });

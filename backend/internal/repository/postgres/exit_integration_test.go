@@ -566,6 +566,12 @@ func TestPostgres_ExitRescanChecksCurrentOrder(t *testing.T) {
 	}
 	winner := f.key()
 	checkExit(t, f.finish(winner, f.start(winner), f.barcode, f.barcode), 201, "")
+	// Returning the immutable finish result does not authorize another scan.
+	replay := f.finish(key, token, f.barcode)
+	checkExit(t, replay, http.StatusOK, "")
+	if replay.Body.String() != mismatch.Body.String() || !strings.Contains(replay.Header().Get("Allow"), "HEAD") {
+		t.Fatal("a replay must preserve the same mismatch and allow a fresh status check")
+	}
 	rec = f.rescan(token)
 	if rec.Code != 409 || rec.Header().Get("X-Exit-Error") != "EXIT_ALREADY_CONFIRMED" || rec.Body.Len() != 0 {
 		t.Fatal("another tab already confirmed the receipt")
