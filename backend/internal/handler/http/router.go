@@ -77,6 +77,7 @@ func NewRouter(
 			api.Head("/exit-simulator/products", cfg.exit.HeadProducts)
 			api.Post("/exit-simulator/preview", cfg.exit.Preview)
 			api.Post("/exit-simulator/verify", cfg.exit.Verify)
+			api.Head("/exit-simulator/verify", cfg.exit.HeadVerify)
 		}
 
 		// Payment Webhook

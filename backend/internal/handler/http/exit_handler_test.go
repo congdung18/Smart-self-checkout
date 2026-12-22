@@ -44,6 +44,9 @@ func TestExitRoutesDefaultOff(t *testing.T) {
 	if rec := doHTTPReq(router, http.MethodHead, "/api/v1/exit-simulator/products", ""); rec.Code != http.StatusNotFound {
 		t.Errorf("disabled simulator exposed its clock: %d", rec.Code)
 	}
+	if rec := doHTTPReq(router, http.MethodHead, "/api/v1/exit-simulator/verify", ""); rec.Code != http.StatusNotFound {
+		t.Errorf("disabled simulator exposed rescan status: %d", rec.Code)
+	}
 	for _, path := range []string{"/orders/demo/pay", "/exit-simulator/preview", "/exit-simulator/verify", "/exit-simulator/products"} {
 		method := http.MethodPost
 		if path == "/exit-simulator/products" {

@@ -52,6 +52,7 @@ export type ExitState =
     }
   | {
       phase: 'MISMATCH';
+      checkRescan?: () => Promise<number>;
       checkingExpiry?: boolean;
       message?: string;
       order: string;
@@ -100,7 +101,7 @@ function qrStatus(batch: Batch) {
   return 'uncertain';
 }
 
-const checkFailed = 'Chưa xác định được hạn mã ra cổng. Hãy thử lại.';
+const checkFailed = 'Chưa xác nhận được trạng thái mã ra cổng. Hãy thử lại.';
 
 export function createExitSession(
   api = exitApi,
@@ -195,10 +196,15 @@ export function createExitSession(
     }
   }
 
-  async function refreshClock(batch: Batch) {
+  async function refreshClock(
+    batch: Batch,
+    checkRescan?: () => Promise<number>,
+  ) {
     const sentAtMs = performance.now();
     const sentWallMs = Date.now();
-    const serverTime = await api.serverTime().catch(() => undefined);
+    const serverTime = checkRescan
+      ? await checkRescan()
+      : await api.serverTime().catch(() => undefined);
     if (serverTime === undefined) return batch;
     const remaining = batch.receipt.expires - serverTime;
     // A pre-sleep lower bound can be too late. Only trust the fresh request.
@@ -495,6 +501,7 @@ export function createExitSession(
         storage.save({ state: 'RESCAN', order_id: result.order });
         transition({
           phase: 'MISMATCH',
+          checkRescan: result.checkRescan,
           order: result.order,
           rows: result.rows,
           batch: rescanBatch,
@@ -511,10 +518,25 @@ export function createExitSession(
     if (result.phase !== 'MISMATCH' || result.checkingExpiry) return;
     if (!result.batch) return resumeRescan(result.order);
     let batch = result.batch;
-    if (qrStatus(batch) === 'uncertain') {
+    if (qrStatus(batch) === 'expired') return clearSession(expiredQRMessage);
+    if (result.checkRescan || qrStatus(batch) === 'uncertain') {
       const waiting = { ...result, checkingExpiry: true, message: undefined };
       transition(waiting);
-      batch = await refreshClock(batch);
+      try {
+        batch = await refreshClock(batch, result.checkRescan);
+      } catch (error) {
+        if (current() !== waiting) return;
+        if (error instanceof ApiError) {
+          const code = error.headers?.get('X-Exit-Error');
+          if (error.status === 409 && code === 'EXIT_ALREADY_CONFIRMED')
+            return clearSession(exitError(new ApiError(409, code)));
+          if (error.status === 410 && code === 'EXIT_QR_EXPIRED')
+            return clearSession(expiredQRMessage);
+        }
+        if (qrStatus(batch) === 'expired')
+          return clearSession(expiredQRMessage);
+        return transition({ ...result, message: checkFailed });
+      }
       if (current() !== waiting) return;
     }
     const status = qrStatus(batch);

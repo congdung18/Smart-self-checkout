@@ -30,6 +30,7 @@ type VerifyRequest struct {
 }
 
 type ExitService interface {
+	RescanTime(context.Context, string) (time.Time, error)
 	ServerTime(context.Context) (time.Time, error)
 	Products(context.Context) ([]domain.ExitProduct, error)
 	Preview(context.Context, string) (*domain.ExitPreview, error)
@@ -126,6 +127,33 @@ func (h *ExitHandler) Preview(w http.ResponseWriter, r *http.Request) {
 	RespondJSON(w, http.StatusOK, preview)
 }
 
+// Check the original signed scan without submitting another preview or attempt.
+func (h *ExitHandler) HeadVerify(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	now, err := h.service.RescanTime(r.Context(), token)
+	if err != nil {
+		var confirmed *domain.ExitConfirmed
+		switch {
+		case errors.As(err, &confirmed):
+			setScanHeader(w, "X-Exit-Error", confirmed.Error())
+			w.WriteHeader(http.StatusConflict)
+		case errors.Is(err, domain.ErrExitExpired):
+			setScanHeader(w, "X-Exit-Error", domain.ErrExitExpired.Error())
+			w.WriteHeader(http.StatusGone)
+		default:
+			respondExitError(w, err)
+		}
+		return
+	}
+	setServerTime(w, now)
+	w.WriteHeader(http.StatusOK)
+}
+
 func (h *ExitHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	var req VerifyRequest
 	keys := r.Header.Values("Idempotency-Key")
@@ -159,5 +187,6 @@ func (h *ExitHandler) Verify(w http.ResponseWriter, r *http.Request) {
 		respondExitError(w, err)
 		return
 	}
+	setScanHeader(w, "Allow", "POST, HEAD, OPTIONS")
 	RespondJSON(w, status, result)
 }
