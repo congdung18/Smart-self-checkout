@@ -19,6 +19,7 @@ module.exports = ({ config }) => {
         api: value('EXPO_PUBLIC_API_URL'),
         store: value('EXPO_PUBLIC_STORE_ID'),
         bankSchemes: value('EXPO_PUBLIC_BANK_SCHEMES'),
+        exitSimulator: value('EXPO_PUBLIC_ENABLE_EXIT_SIMULATOR') === 'true',
         demo: value('EXPO_PUBLIC_DEMO_PAYMENT') === 'true',
       },
     },

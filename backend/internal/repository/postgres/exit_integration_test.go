@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -297,12 +298,82 @@ func TestPostgres_ExitDeadlines(t *testing.T) {
 	checkExit(t, f.finish(key, token, f.barcode, f.barcode), 200, "")
 }
 
+type timedExitRepository struct {
+	domain.ExitRepository
+	countedAt time.Time
+}
+
+func (r *timedExitRepository) PaidUnitCount(ctx context.Context, id string) (int, error) {
+	count, err := r.ExitRepository.PaidUnitCount(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	// Use the same database clock as Start, without sleeping or locking order_items.
+	r.countedAt, _, err = r.ExitRepository.ExitState(ctx, id)
+	return count, err
+}
+
+func TestPostgres_ExitStartAfterScanLimitLookup(t *testing.T) {
+	f := setupExit(t)
+	repo := &timedExitRepository{ExitRepository: postgres.NewExitRepository(f.pool)}
+	const window = 2 * time.Second
+	svc := service.NewExitService(repo, f.txManager, service.ExitServiceConfig{
+		StoreID: "STORE-INT", SigningSecret: f.exitSecret, QRTTL: 30 * time.Minute,
+		ScanMaxDuration: window, MaxScanItems: 1, TxTimeout: 3 * time.Second,
+	})
+	start, err := svc.Start(context.Background(), f.key(), f.qr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := exitqr.VerifyScanToken(start.Token, f.exitSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repo.countedAt.IsZero() || claims.StartedAt.Before(repo.countedAt) {
+		t.Fatalf("scan started at %v before limit lookup completed at %v", claims.StartedAt, repo.countedAt)
+	}
+	if !start.FinishBy.Equal(claims.StartedAt.Add(window)) || !claims.FinishBy.Equal(start.FinishBy) {
+		t.Fatal("scan must receive the full window in both response and token")
+	}
+}
+
 func TestPostgres_ExitScanLimit(t *testing.T) {
-	f := setupExitWithLimits(t, 2, 3*time.Second)
+	f := setupExitWithLimits(t, 3, 3*time.Second)
+	checkLimit := func(rec *httptest.ResponseRecorder, want string) {
+		t.Helper()
+		const header = "X-Exit-Max-Scan-Items"
+		if rec.Header().Get(header) != want || !slices.Contains(rec.Header().Values("Access-Control-Expose-Headers"), header) {
+			t.Fatalf("expected browser-visible scan limit %s, got %v", want, rec.Header())
+		}
+	}
+	checkLimit(f.preview(f.qr), "3")
+	// The two paid units must remain scannable even after reducing the limit.
+	f.api = exitRouter(f.testEnv, 1, 3*time.Second)
+	checkLimit(f.preview(f.qr), "2")
 	key := f.key()
-	token := f.start(key)
-	checkExit(t, f.finish(key, token, f.barcode, f.barcode, f.barcode), 400, "INVALID_REQUEST")
-	checkExit(t, f.finish(key, token, f.barcode, f.barcode), 201, "")
+	start := requestExit(f.api, exitPath+"verify", key, map[string]string{"action": "start", "exit_qr_payload": f.qr})
+	checkExit(t, start, 200, "")
+	checkLimit(start, "2")
+	var scan domain.ScanStart
+	if err := json.Unmarshal(start.Body.Bytes(), &scan); err != nil {
+		t.Fatal(err)
+	}
+	const startedHeader = "X-Exit-Scan-Started-At"
+	if !slices.Contains(start.Header().Values("Access-Control-Expose-Headers"), startedHeader) {
+		t.Fatal("scan start time is not visible to the browser")
+	}
+	claims, err := exitqr.VerifyScanToken(scan.Token, f.exitSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := time.Parse(time.RFC3339Nano, start.Header().Get(startedHeader))
+	if err != nil || !started.Equal(claims.StartedAt) || !scan.FinishBy.Equal(claims.FinishBy) {
+		t.Fatal("browser scan window differs from the signed window")
+	}
+	over := f.finish(key, scan.Token, f.barcode, f.barcode, f.barcode)
+	checkExit(t, over, 400, "INVALID_REQUEST")
+	checkLimit(over, "2")
+	checkExit(t, f.finish(key, scan.Token, f.barcode, f.barcode), 201, "")
 }
 
 func TestPostgres_ExitTimeoutAndRetry(t *testing.T) {

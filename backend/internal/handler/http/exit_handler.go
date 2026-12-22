@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,8 +40,18 @@ type ExitHandler struct{ service ExitService }
 
 func NewExitHandler(s ExitService) *ExitHandler { return &ExitHandler{service: s} }
 
+func setScanLimit(w http.ResponseWriter, limit int) {
+	setScanHeader(w, "X-Exit-Max-Scan-Items", strconv.Itoa(limit))
+}
+
+func setScanHeader(w http.ResponseWriter, header, value string) {
+	w.Header().Set(header, value)
+	w.Header().Add("Access-Control-Expose-Headers", header)
+}
+
 func respondExitError(w http.ResponseWriter, err error) {
 	var confirmed *domain.ExitConfirmed
+	var overLimit *domain.ExitScanLimitError
 	switch {
 	case errors.As(err, &confirmed):
 		RespondJSON(w, http.StatusConflict, struct {
@@ -48,6 +59,9 @@ func respondExitError(w http.ResponseWriter, err error) {
 			ConfirmedAt time.Time `json:"confirmed_at"`
 		}{confirmed.Error(), confirmed.At})
 	case errors.Is(err, domain.ErrExitRequest):
+		if errors.As(err, &overLimit) {
+			setScanLimit(w, overLimit.Limit)
+		}
 		RespondError(w, http.StatusBadRequest, domain.ErrExitRequest.Error())
 	case errors.Is(err, domain.ErrExitStore):
 		RespondError(w, http.StatusForbidden, domain.ErrExitStore.Error())
@@ -90,6 +104,7 @@ func (h *ExitHandler) Preview(w http.ResponseWriter, r *http.Request) {
 		respondExitError(w, err)
 		return
 	}
+	setScanLimit(w, preview.MaxItems)
 	RespondJSON(w, http.StatusOK, preview)
 }
 
@@ -105,7 +120,14 @@ func (h *ExitHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
 	switch {
 	case req.Action == actionStart && strings.TrimSpace(req.QR) != "" && req.Token == "" && req.Barcodes == nil:
-		result, err = h.service.Start(r.Context(), keys[0], req.QR)
+		start, startErr := h.service.Start(r.Context(), keys[0], req.QR)
+		if startErr != nil {
+			respondExitError(w, startErr)
+			return
+		}
+		setScanLimit(w, start.MaxItems)
+		setScanHeader(w, "X-Exit-Scan-Started-At", start.StartedAt.UTC().Format(time.RFC3339Nano))
+		result = start
 	case req.Action == actionFinish && req.QR == "" && req.Token != "" && len(req.Barcodes) > 0:
 		var replay bool
 		result, replay, err = h.service.Finish(r.Context(), keys[0], req.Token, req.Barcodes)

@@ -29,3 +29,24 @@ Trên iPhone, đăng nhập cùng tài khoản Expo trong Expo Go và Expo CLI. 
 Chạy `npm run typecheck`, `npm run lint` và `npm test` trước khi gửi PR. Chạy bộ QA live theo workflow với database riêng vì bộ test xóa dữ liệu giỏ và đơn trong database đích.
 
 Để chạy luồng Maestro, mở giỏ hàng trong bản phát triển có bật mô phỏng và kết nối API demo, rồi chạy `maestro test -e APP_ID="$APP_ID" -e PRODUCT_BARCODE="$PRODUCT_BARCODE" .maestro/checkout.yaml` với mã ứng dụng đang mở và một mã vạch có trong danh mục. Luồng này dùng ô nhập mã để kiểm tra giao diện độc lập với camera.
+
+## Kiểm tra tại cổng ra trên Expo Web
+
+Chỉ bật simulator trong môi trường phát triển. Áp dụng migration 004, đặt `ENABLE_EXIT_SIMULATOR=true` và `EXPO_PUBLIC_ENABLE_EXIT_SIMULATOR=true` trong `.env` ở gốc repo. Nếu muốn mô phỏng thanh toán, bật riêng cả `ENABLE_DEMO_PAYMENT=true` và `EXPO_PUBLIC_DEMO_PAYMENT=true`. Khởi động lại Go API và Expo Web. Dùng localhost hoặc HTTPS để trình duyệt cho phép sao chép.
+
+1. Ở tab mua hàng, thêm hai lon Coca-Cola (`89345601`) và một chai Aquafina (`89345602`). Thanh toán rồi chọn **Sao chép Exit QR**.
+2. Mở `/exit-simulator` trong tab thứ hai, dán mã và xác thực. Đặt một lon Coca-Cola, một chai Aquafina và một gói Oishi (`89345603`) lên băng chuyền. Chọn **Mô phỏng lỗi đọc** ở món thứ hai rồi bắt đầu.
+3. Khi băng chuyền dừng, chọn **Đặt lại và quét tiếp**. Cổng phải đóng vì thiếu một lon Coca-Cola và có thêm một gói Oishi.
+4. Chọn **Quét lại hàng hóa**. Đặt lại toàn bộ hàng theo thứ tự Aquafina, Coca-Cola, Coca-Cola rồi chạy. Cổng mở một lần. Tải lại trang chỉ hiện xác nhận. Chọn **Khách tiếp theo** và thử lại mã cũ để kiểm tra thông báo đơn đã qua cổng.
+
+Chạy cùng phiên bản Go API và Expo Web để trình duyệt đọc được header `X-Exit-Max-Scan-Items` khi xác thực và bắt đầu quét. API lấy số lớn hơn giữa `EXIT_MAX_SCAN_ITEMS` và tổng số món đã mua. Mỗi món tính riêng, kể cả mã trùng. Nếu giới hạn giảm trong khi quét, xóa bớt món trên băng chuyền rồi bắt đầu lượt mới. Máy chủ quyết định thời hạn QR.
+
+Triển khai Go API trước Expo Web. Khi bắt đầu quét, trình duyệt tính thời lượng bằng `finish_by` trừ `X-Exit-Scan-Started-At`, sau đó dùng `performance.now()` để trừ thời gian đã trôi qua từ lúc gửi yêu cầu, kể cả khi tạm dừng. Nếu thiếu mốc bắt đầu hoặc thời lượng không hợp lệ, băng chuyền chưa chạy và người dùng có thể thử lại.
+
+Nếu một sản phẩm có mã hoặc tên không hợp lệ, danh mục vẫn hiển thị các sản phẩm còn lại. Mã có dạng Exit QR nhưng ngày không tồn tại vẫn được coi là mã hàng nếu thỏa các điều kiện khác.
+
+Tab kiểm tra chỉ giữ mã ra cổng trong bộ nhớ. Khi chưa nhận được kết quả, tải lại đúng tab để gửi lại lượt quét đã lưu. Ứng dụng đối chiếu `order_id` đã lưu trước khi hiển thị kết quả. Nếu API tạm tắt (404) hoặc giới hạn tần suất (429), chọn **Thử xác minh lại** khi dịch vụ sẵn sàng.
+
+Nếu sau khi tải lại, máy chủ báo vượt số món, dán lại mã của cùng hóa đơn để chỉnh lô vừa quét. Danh sách chờ chỉnh sửa chỉ còn trong bộ nhớ của trang. Khi hàng hóa sai lệch, tab chỉ lưu trạng thái `RESCAN` và `order_id`. Chọn **Quét lại hàng hóa** để nạp lại từ đầu. Sau khi tải lại trang, dán mã của cùng hóa đơn hoặc chọn **Hủy phiên** để chuyển sang đơn khác. Phiên chờ của phiên bản cũ thiếu `order_id` cần xác thực lại.
+
+Nếu mạng gián đoạn hoặc máy chủ trả lỗi 5xx, tab kiểm tra tự gửi lại yêu cầu xác minh sau 2, 4 rồi 8 giây. Khi hết lượt thử hoặc nhận phản hồi sai định dạng, cổng vẫn đóng. Chọn **Thử xác minh lại** để gửi lại đúng lượt quét. Nếu dữ liệu lưu trong tab bị hỏng, ứng dụng xóa riêng mục đó và yêu cầu dán lại mã. Khi trình duyệt chặn truy cập bộ nhớ, hãy khôi phục quyền truy cập rồi chọn **Thử lại**.

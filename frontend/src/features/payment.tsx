@@ -16,6 +16,26 @@ import {
 import { finish, refresh, run, updatePayment } from '@/lib/session';
 import { Action, money } from './controls';
 
+function CopyExitQR({ payload }: { payload: string }) {
+  const [notice, setNotice] = useState('');
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(payload);
+      setNotice('Đã sao chép. Dán mã vào tab kiểm tra hàng hóa.');
+    } catch {
+      setNotice(
+        'Không thể sao chép. Hãy cho phép truy cập bộ nhớ tạm trên HTTPS hoặc localhost.',
+      );
+    }
+  }
+  return (
+    <>
+      <Action subtle title="Sao chép Exit QR" onPress={() => void copy()} />
+      {!!notice && <Text accessibilityLiveRegion="polite">{notice}</Text>}
+    </>
+  );
+}
+
 export function Payment({
   order,
   payment,
@@ -108,6 +128,9 @@ export function Payment({
               quietZone={12}
             />
             <Text>Xuất trình mã này tại cổng ra.</Text>
+            {config.exitSimulator && (
+              <CopyExitQR payload={payment.receipt.exit_qr_payload} />
+            )}
           </>
         )}
       </Card>
