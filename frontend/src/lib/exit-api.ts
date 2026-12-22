@@ -29,10 +29,11 @@ export type Comparison = {
   delta: number;
   status: keyof typeof statusLabels;
 };
+export const expiredQRMessage = 'Mã ra cổng đã hết hạn.';
 const messages: Record<string, string> = {
   INVALID_EXIT_QR: 'Mã ra cổng không hợp lệ.',
   ORDER_NOT_PAID: 'Đơn hàng chưa thanh toán.',
-  EXIT_QR_EXPIRED: 'Mã ra cổng đã hết hạn.',
+  EXIT_QR_EXPIRED: expiredQRMessage,
   SCAN_DEADLINE_EXCEEDED: 'Đã hết thời gian quét. Vui lòng bắt đầu lại.',
   EXIT_ALREADY_CONFIRMED: 'Đơn hàng đã qua cổng.',
   STORE_MISMATCH: 'Mã thuộc cửa hàng khác.',
@@ -106,15 +107,27 @@ function validExitTimestamp(value: string) {
   );
 }
 const exitSignatureBytes = 16;
-function looksLikeExitPayload(code: string) {
-  if (!code.startsWith('EXIT|')) return false;
+function exitPayloadOrder(code: string) {
+  if (!code.startsWith('EXIT|')) return;
   const parts = code.split('|');
-  return (
+  if (
     parts.length === 4 &&
-    !!parts[1] &&
+    parts[1] &&
     validExitTimestamp(parts[2]) &&
     new TextEncoder().encode(parts[3]).length === exitSignatureBytes
-  );
+  )
+    return parts[1];
+}
+
+// Preview returns these codes only after verifying the submitted QR.
+// Use its order ID solely to correlate that response with the saved session.
+export function terminalPreviewOrder(qr: string, error: unknown) {
+  if (!(error instanceof ApiError)) return;
+  if (
+    (error.status === 409 && error.detail === 'EXIT_ALREADY_CONFIRMED') ||
+    (error.status === 410 && error.detail === 'EXIT_QR_EXPIRED')
+  )
+    return exitPayloadOrder(qr);
 }
 
 export function validBarcode(code: unknown): code is string {
@@ -127,7 +140,7 @@ export function validBarcode(code: unknown): code is string {
     !code.endsWith('\u0085') &&
     !code.includes('\0') &&
     Array.from(code).length <= barcodeMaxLength &&
-    !looksLikeExitPayload(code)
+    exitPayloadOrder(code) === undefined
   );
 }
 function comparisonRow(raw: unknown): Comparison {
@@ -203,6 +216,7 @@ export const exitApi = {
     if (deadline <= startedAt) invalid();
     return {
       token: nonempty(started.scan_token),
+      startedAt,
       deadline,
       motionDeadlineMs: sentAtMs + (deadline - startedAt),
       maxItems: requiredLimit(headers),

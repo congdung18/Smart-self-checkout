@@ -21,10 +21,11 @@ function setup(maxItems = 10) {
       saved = null;
     }),
   };
+  const serverNow = Date.now();
   const api = {
     preview: jest.fn<typeof exitApi.preview>().mockResolvedValue({
       order: 'order',
-      expires: Date.now() + 10000,
+      expires: serverNow + 10000,
       maxItems,
     }),
     products: jest
@@ -32,7 +33,8 @@ function setup(maxItems = 10) {
       .mockResolvedValue([{ barcode: 'A', name: 'Milk' }]),
     start: jest.fn<typeof exitApi.start>().mockResolvedValue({
       token: randomId(),
-      deadline: Date.now() + 30000,
+      startedAt: serverNow,
+      deadline: serverNow + 30000,
       motionDeadlineMs: performance.now() + 30000,
       maxItems,
     }),
@@ -287,6 +289,7 @@ test.each(['start', 'finish'])(
     if (phase === 'start') {
       api.start.mockResolvedValueOnce({
         token: randomId(),
+        startedAt: Date.now(),
         deadline: Date.now() + 30000,
         motionDeadlineMs: performance.now() + 30000,
         maxItems: 2,
@@ -510,4 +513,118 @@ test('refresh after mismatch binds rescans to the receipt until cancellation', a
     phase: 'LOADING',
     receipt: { order: 'other' },
   });
+});
+
+test('rescan ends at the server QR expiry even with a slow client clock', async () => {
+  jest.useFakeTimers();
+  const { session, api, scan, storage, state } = setup();
+  api.finish.mockResolvedValueOnce(mismatch);
+  await session.preview('receipt');
+  await scan(['B']);
+  expect(state().phase).toBe('MISMATCH');
+  jest.setSystemTime(Date.now() - 120000);
+  jest.advanceTimersByTime(10000);
+  session.rescan();
+  session.add('A');
+  await session.start();
+  expect(state()).toMatchObject({
+    phase: 'IDLE',
+    message: expect.stringContaining('hết hạn'),
+  });
+  expect(storage.read()).toBeNull();
+  expect(api.preview).toHaveBeenCalledTimes(1);
+  expect(api.start).toHaveBeenCalledTimes(1);
+});
+
+function receiptFor(order: string) {
+  const signature = randomId().replaceAll('-', '').slice(0, 16);
+  return ['EXIT', order, new Date().toISOString(), signature].join('|');
+}
+
+test.each([
+  [409, 'EXIT_ALREADY_CONFIRMED'],
+  [410, 'EXIT_QR_EXPIRED'],
+] as const)(
+  'restored rescan releases only the corresponding receipt on %i',
+  async (status, code) => {
+    const { session, api, scan, storage, create } = setup();
+    const qr = receiptFor('order');
+    api.finish.mockResolvedValueOnce(mismatch);
+    await session.preview(qr);
+    await scan(['B']);
+    session.stop();
+    const restored = create();
+    await restored.restore();
+    api.preview.mockRejectedValueOnce(new ApiError(status, code));
+    await restored.preview(receiptFor('other'));
+    expect(storage.read()).toEqual({ state: 'RESCAN', order_id: 'order' });
+    expect(restored.store.getState()).toMatchObject({
+      resume: { order_id: 'order' },
+    });
+    api.preview.mockRejectedValueOnce(new ApiError(status, code));
+    await restored.preview(qr);
+    expect(storage.read()).toBeNull();
+    expect(restored.store.getState()).toMatchObject({
+      phase: 'IDLE',
+      resume: undefined,
+    });
+    api.preview.mockResolvedValueOnce({
+      order: 'next',
+      expires: Date.now() + 10000,
+      maxItems: 2,
+    });
+    await restored.preview(receiptFor('next'));
+    expect(restored.store.getState()).toMatchObject({
+      phase: 'LOADING',
+      receipt: { order: 'next' },
+    });
+  },
+);
+
+test('unconfirmed errors and a late preview never clear a restored rescan', async () => {
+  const { session, api, storage } = setup();
+  const saved = { state: 'RESCAN' as const, order_id: 'order' };
+  storage.save(saved);
+  await session.restore();
+  const qr = receiptFor('order');
+  for (const error of [
+    new ApiError(409, 'IDEMPOTENCY_CONFLICT'),
+    new ApiError(410, 'SCAN_DEADLINE_EXCEEDED'),
+    new ApiError(422, 'INVALID_EXIT_QR'),
+    new ApiError(503),
+  ]) {
+    api.preview.mockRejectedValueOnce(error);
+    await session.preview(qr);
+    expect(storage.read()).toEqual(saved);
+  }
+  api.preview.mockRejectedValueOnce(new ApiError(410, 'EXIT_QR_EXPIRED'));
+  const delayed = session.preview(qr);
+  await session.restore();
+  await delayed;
+  expect(storage.read()).toEqual(saved);
+  expect(storage.clear).not.toHaveBeenCalled();
+});
+
+test('finish retries keep the original QR expiry until rescan', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, storage } = setup();
+  api.finish
+    .mockRejectedValueOnce(new ApiError(503))
+    .mockResolvedValueOnce(mismatch);
+  await session.preview('receipt');
+  session.add('A');
+  await session.start();
+  jest.advanceTimersByTime(9000);
+  session.readUnit('1');
+  await session.cleared('1');
+  expect(storage.read()).toMatchObject({ state: 'PENDING' });
+  await jest.runOnlyPendingTimersAsync();
+  expect(api.finish.mock.calls[1]).toEqual(api.finish.mock.calls[0]);
+  expect(state().phase).toBe('MISMATCH');
+  session.rescan();
+  expect(state()).toMatchObject({
+    phase: 'IDLE',
+    message: expect.stringContaining('hết hạn'),
+  });
+  expect(storage.read()).toBeNull();
 });

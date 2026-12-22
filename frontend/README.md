@@ -47,6 +47,10 @@ Nếu một sản phẩm có mã hoặc tên không hợp lệ, danh mục vẫn
 
 Tab kiểm tra chỉ giữ mã ra cổng trong bộ nhớ. Khi chưa nhận được kết quả, tải lại đúng tab để gửi lại lượt quét đã lưu. Ứng dụng đối chiếu `order_id` đã lưu trước khi hiển thị kết quả. Nếu API tạm tắt (404) hoặc giới hạn tần suất (429), chọn **Thử xác minh lại** khi dịch vụ sẵn sàng.
 
-Nếu sau khi tải lại, máy chủ báo vượt số món, dán lại mã của cùng hóa đơn để chỉnh lô vừa quét. Danh sách chờ chỉnh sửa chỉ còn trong bộ nhớ của trang. Khi hàng hóa sai lệch, tab chỉ lưu trạng thái `RESCAN` và `order_id`. Chọn **Quét lại hàng hóa** để nạp lại từ đầu. Sau khi tải lại trang, dán mã của cùng hóa đơn hoặc chọn **Hủy phiên** để chuyển sang đơn khác. Phiên chờ của phiên bản cũ thiếu `order_id` cần xác thực lại.
+Nếu sau khi tải lại, máy chủ báo vượt số món, dán lại mã của cùng hóa đơn để chỉnh lô vừa quét. Danh sách chờ chỉnh sửa chỉ còn trong bộ nhớ của trang. Phiên chờ của phiên bản cũ thiếu `order_id` cần xác thực lại.
+
+Khi hàng hóa sai lệch, tab chỉ lưu trạng thái `RESCAN` và `order_id`. Khi bạn chọn **Quét lại hàng hóa**, trình duyệt ước tính hạn QR từ `exit_expires_at`, `X-Exit-Scan-Started-At` và thời gian đã trôi qua kể từ lúc nhận phản hồi start. Nếu đã hết hạn, phiên kết thúc ngay. Nếu còn hạn, băng chuyền trở về lô trống, không gọi lại preview. Máy chủ kiểm tra lại khi bắt đầu lượt mới.
+
+Sau khi tải lại trang, dán mã của cùng hóa đơn hoặc chọn **Hủy phiên** để chuyển sang đơn khác. Nếu preview xác nhận đúng hóa đơn đã qua cổng hoặc hết hạn, ứng dụng xóa phiên và cho phép nhập hóa đơn mới. Dán nhầm mã của đơn khác hoặc gặp lỗi mạng vẫn giữ phiên cũ.
 
 Nếu mạng gián đoạn hoặc máy chủ trả lỗi 5xx, tab kiểm tra tự gửi lại yêu cầu xác minh sau 2, 4 rồi 8 giây. Khi hết lượt thử hoặc nhận phản hồi sai định dạng, cổng vẫn đóng. Chọn **Thử xác minh lại** để gửi lại đúng lượt quét. Nếu dữ liệu lưu trong tab bị hỏng, ứng dụng xóa riêng mục đó và yêu cầu dán lại mã. Khi trình duyệt chặn truy cập bộ nhớ, hãy khôi phục quyền truy cập rồi chọn **Thử lại**.

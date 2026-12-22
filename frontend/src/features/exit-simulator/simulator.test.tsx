@@ -144,6 +144,7 @@ test('catalog, manual entry and repositioning lead to a discrepancy and a clean 
       products: async () => [{ name: 'Milk', barcode: 'A' }],
       start: async () => ({
         token: randomId(),
+        startedAt: Date.now(),
         deadline: Date.now() + 60000,
         motionDeadlineMs: performance.now() + 60000,
         maxItems: 1,

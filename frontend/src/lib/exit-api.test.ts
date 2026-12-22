@@ -66,6 +66,7 @@ test('preview, products, start and finish preserve the server contract and key',
   expect(await exitApi.products()).toEqual([{ barcode: 'A', name: 'Milk' }]);
   expect(await exitApi.start('receipt', pending.idempotency_key)).toEqual({
     token: pending.scan_token,
+    startedAt: Date.parse(deadline) - 30000,
     deadline: Date.parse(deadline),
     motionDeadlineMs: expect.any(Number),
     maxItems: 27,
@@ -195,6 +196,7 @@ test('start measures the server window from request dispatch despite client cloc
       };
     });
     const scan = await exitApi.start('receipt', pending.idempotency_key);
+    expect(scan.startedAt).toBe(start);
     expect(scan.motionDeadlineMs).toBe(sent + duration);
     jest.setSystemTime(start + duration);
     expect(scan.motionDeadlineMs - performance.now()).toBe(duration - 350);

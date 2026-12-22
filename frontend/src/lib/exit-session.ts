@@ -5,6 +5,8 @@ import {
   exitApi,
   InvalidExitResponse,
   exitError,
+  expiredQRMessage,
+  terminalPreviewOrder,
   scanLimit,
   validBarcode,
   type Comparison,
@@ -17,7 +19,8 @@ export type Unit = Product & { id: string; unreadable: boolean };
 type Receipt = { qr: string; order: string; expires: number; maxItems: number };
 type Batch = { receipt: Receipt; products: Product[]; units: Unit[] };
 type Resume = Pick<Pending, 'order_id' | 'scanned_barcodes'>;
-type Scan = Batch & {
+type ScannedBatch = Batch & { qrDeadlineMs: number };
+type Scan = ScannedBatch & {
   key: string;
   token: string;
   deadline: number;
@@ -30,8 +33,18 @@ export type ExitState =
   | (Batch & { phase: 'LOADING' | 'STARTING'; message?: string })
   | (Scan & { phase: 'MOVING' | 'PAUSED' | 'CLEARING' })
   | { phase: 'VERIFYING'; message?: string }
-  | { phase: 'RETRY_FINISH'; pending: Pending; batch?: Batch; message: string }
-  | { phase: 'MISMATCH'; order: string; rows: Comparison[]; batch?: Batch }
+  | {
+      phase: 'RETRY_FINISH';
+      pending: Pending;
+      batch?: ScannedBatch;
+      message: string;
+    }
+  | {
+      phase: 'MISMATCH';
+      order: string;
+      rows: Comparison[];
+      batch?: ScannedBatch;
+    }
   | { phase: 'OPEN'; attempt: string; restored: boolean };
 
 const storageError =
@@ -117,11 +130,19 @@ export function createExitSession(
     const { resume } = state;
     const waiting = { phase: 'PREVIEWING' } as const;
     transition(waiting);
+    let receipt: Awaited<ReturnType<typeof api.preview>>;
     try {
-      const receipt = await api.preview(qr);
+      receipt = await api.preview(qr);
+    } catch (error) {
       if (current() !== waiting) return;
-      if (resume && receipt.order !== resume.order_id)
-        return idle('Hãy dán mã của đúng hóa đơn đang quét.', resume);
+      if (resume && terminalPreviewOrder(qr, error) === resume.order_id)
+        return clearSession(exitError(error));
+      return idle(exitError(error), resume);
+    }
+    if (current() !== waiting) return;
+    if (resume && receipt.order !== resume.order_id)
+      return idle('Hãy dán mã của đúng hóa đơn đang quét.', resume);
+    try {
       const products = await api.products();
       if (current() !== waiting) return;
       const units =
@@ -169,13 +190,20 @@ export function createExitSession(
     transition(waiting);
     try {
       const key = newId();
-      const { maxItems, ...scan } = await api.start(batch.receipt.qr, key);
+      const { maxItems, startedAt, ...scan } = await api.start(
+        batch.receipt.qr,
+        key,
+      );
       if (current() !== waiting) return;
       const receipt = { ...batch.receipt, maxItems };
       if (batch.units.length > maxItems) return load({ ...batch, receipt });
+      // Both timestamps come from the server. Anchor elapsed time on receipt
+      // so a slow start request cannot prematurely expire a valid QR.
+      const qrDeadlineMs = performance.now() + (receipt.expires - startedAt);
       transition({
         ...batch,
         receipt,
+        qrDeadlineMs,
         ...scan,
         key,
         phase: 'MOVING',
@@ -223,6 +251,7 @@ export function createExitSession(
     };
     return verify(pending, {
       receipt: scan.receipt,
+      qrDeadlineMs: scan.qrDeadlineMs,
       products: scan.products,
       units: scan.units,
     });
@@ -235,7 +264,7 @@ export function createExitSession(
   }
 
   // Keep the original key and scan order until the server returns a definitive result.
-  async function verify(pending: Pending, batch?: Batch, retries = 0) {
+  async function verify(pending: Pending, batch?: ScannedBatch, retries = 0) {
     const waiting = { phase: 'VERIFYING' } as const;
     transition(waiting);
     function pause(message: string) {
@@ -323,6 +352,8 @@ export function createExitSession(
     const result = current();
     if (result.phase !== 'MISMATCH') return;
     if (!result.batch) return resumeRescan(result.order);
+    if (performance.now() >= result.batch.qrDeadlineMs)
+      return clearSession(expiredQRMessage);
     load({ ...result.batch, units: [] });
   }
   return {
