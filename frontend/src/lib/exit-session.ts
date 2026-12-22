@@ -35,7 +35,11 @@ type Scan = Batch & {
 export type ExitState =
   | { phase: 'RESTORING' | 'PREVIEWING' | 'BLOCKED'; message?: string }
   | { phase: 'IDLE'; message?: string; resume?: Resume }
-  | (Batch & { phase: 'LOADING' | 'STARTING'; message?: string })
+  | (Batch & {
+      phase: 'LOADING' | 'STARTING';
+      message?: string;
+      checkingExpiry?: boolean;
+    })
   | (Scan & { phase: 'MOVING' | 'PAUSED' | 'CLEARING' })
   | { phase: 'VERIFYING'; message?: string }
   | {
@@ -102,7 +106,8 @@ export function createExitSession(
     transition({ phase: 'IDLE', message, resume });
   const blocked = () => transition({ phase: 'BLOCKED', message: storageError });
   let retryClear: { saved?: string; message?: string } | undefined;
-  const load = (batch: Batch, message?: string) =>
+  const load = (batch: Batch, message?: string) => {
+    if (qrStatus(batch) === 'expired') return clearSession(expiredQRMessage);
     transition({
       phase: 'LOADING',
       receipt: batch.receipt,
@@ -112,6 +117,7 @@ export function createExitSession(
       units: batch.units,
       message,
     });
+  };
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   const retryDelaysMs = [2000, 4000, 8000];
   function stop() {
@@ -242,32 +248,62 @@ export function createExitSession(
     return { id: newId(), barcode, name, unreadable: false };
   }
 
-  function add(input: string) {
+  // Recheck at the point of use too. A background tab may defer timers.
+  function editBatch(change: (batch: Batch) => void) {
     const batch = current();
-    if (batch.phase !== 'LOADING') return;
-    if (batch.units.length >= batch.receipt.maxItems) return;
-    const barcode = input.trim();
-    if (barcode === batch.receipt.qr || !validBarcode(barcode))
-      return load(batch, 'Mã vạch không hợp lệ.');
-    const unit = unitFor(batch.products, barcode);
-    load({ ...batch, units: [...batch.units, unit] });
+    if (batch.phase !== 'LOADING' || batch.checkingExpiry) return;
+    const status = qrStatus(batch);
+    if (status === 'expired') return clearSession(expiredQRMessage);
+    if (status === 'valid') return change(batch);
+    const waiting = { ...batch, checkingExpiry: true, message: undefined };
+    transition(waiting);
+    return refreshClock(batch).then((updated) => {
+      if (current() !== waiting) return;
+      const checked = qrStatus(updated);
+      if (checked === 'expired') return clearSession(expiredQRMessage);
+      if (checked === 'uncertain') return load(updated, checkFailed);
+      change(updated);
+    });
+  }
+
+  function checkLoading() {
+    const batch = current();
+    if (batch.phase === 'LOADING' && qrStatus(batch) === 'expired')
+      clearSession(expiredQRMessage);
+  }
+
+  function add(input: string) {
+    return editBatch((batch) => {
+      if (batch.units.length >= batch.receipt.maxItems) return load(batch);
+      const barcode = input.trim();
+      if (barcode === batch.receipt.qr || !validBarcode(barcode))
+        return load(batch, 'Mã vạch không hợp lệ.');
+      const unit = unitFor(batch.products, barcode);
+      load({ ...batch, units: [...batch.units, unit] });
+    });
   }
 
   function edit(id: string, action: 'remove' | 'toggle-read-error') {
-    const batch = current();
-    if (batch.phase !== 'LOADING') return;
-    const units =
-      action === 'remove'
-        ? batch.units.filter((unit) => unit.id !== id)
-        : batch.units.map((unit) =>
-            unit.id === id ? { ...unit, unreadable: !unit.unreadable } : unit,
-          );
-    load({ ...batch, units });
+    return editBatch((batch) => {
+      const units =
+        action === 'remove'
+          ? batch.units.filter((unit) => unit.id !== id)
+          : batch.units.map((unit) =>
+              unit.id === id ? { ...unit, unreadable: !unit.unreadable } : unit,
+            );
+      load({ ...batch, units });
+    });
   }
 
   async function start() {
     const batch = current();
-    if (batch.phase !== 'LOADING' || !batch.units.length) return;
+    if (
+      batch.phase !== 'LOADING' ||
+      batch.checkingExpiry ||
+      !batch.units.length
+    )
+      return;
+    if (qrStatus(batch) === 'expired') return clearSession(expiredQRMessage);
     if (batch.units.length > batch.receipt.maxItems) return;
     const waiting = { ...batch, phase: 'STARTING' } as const;
     transition(waiting);
@@ -453,6 +489,7 @@ export function createExitSession(
     stop,
     reset,
     preview,
+    checkLoading,
     add,
     edit,
     start,
