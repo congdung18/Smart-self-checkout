@@ -2,7 +2,8 @@ import { config, record } from './checkout';
 import { type Pending, validBarcode } from './exit-api';
 
 type Open = { state: 'OPEN'; attempt_id: string };
-type Saved = Open | (Pending & { state: 'PENDING' });
+type Rescan = { state: 'RESCAN'; order_id: string };
+type Saved = Open | Rescan | (Pending & { state: 'PENDING' });
 const storageKey = JSON.stringify(['ssc-exit', config.api, config.store]);
 
 export class CorruptExitEntry extends Error {}
@@ -39,10 +40,11 @@ function validatedEntry(entry: Record<string, unknown>): Saved {
   } = entry;
   if (state === 'OPEN' && typeof attempt_id === 'string' && attempt_id.trim())
     return { state, attempt_id };
+  if (typeof order_id !== 'string' || !order_id.trim())
+    throw new CorruptExitEntry();
+  if (state === 'RESCAN') return { state, order_id };
   if (
     state === 'PENDING' &&
-    typeof order_id === 'string' &&
-    order_id.trim() &&
     typeof idempotency_key === 'string' &&
     idempotency_key.trim() &&
     typeof scan_token === 'string' &&

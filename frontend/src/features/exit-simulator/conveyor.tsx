@@ -10,6 +10,18 @@ const leaveReaderMs = 480;
 const rollerCount = 22;
 const motionBudgetRatio = 0.7;
 
+// Recompute after every step, including time spent paused at the reader.
+export function motionDurationMs(
+  motionDeadlineMs: number,
+  remaining: number,
+  leaving: boolean,
+) {
+  const availableMs = Math.max(0, motionDeadlineMs - performance.now());
+  const stepsLeft = 2 * remaining - (leaving ? 1 : 0);
+  const stepBudgetMs = (availableMs * motionBudgetRatio) / stepsLeft;
+  return Math.min(stepBudgetMs, leaving ? leaveReaderMs : travelToReaderMs);
+}
+
 export function Conveyor({
   scan,
   session,
@@ -23,20 +35,13 @@ export function Conveyor({
   const index = leaving ? scan.read.length - 1 : scan.read.length;
   const unit = scan.units[index];
   const remaining = scan.units.length - index;
-  const deadline = scan.deadline;
+  const { motionDeadlineMs } = scan;
   useEffect(() => {
     if (paused) return;
     position.setValue(leaving ? 0.5 : 0);
-    // Reserve time for rendering and submitting larger batches.
-    const availableMs = Math.max(0, deadline - Date.now());
-    const stepsLeft = 2 * remaining - (leaving ? 1 : 0);
-    const stepBudgetMs = (availableMs * motionBudgetRatio) / stepsLeft;
     const motion = Animated.timing(position, {
       toValue: leaving ? 1 : 0.5,
-      duration: Math.min(
-        stepBudgetMs,
-        leaving ? leaveReaderMs : travelToReaderMs,
-      ),
+      duration: motionDurationMs(motionDeadlineMs, remaining, leaving),
       easing: Easing.linear,
       useNativeDriver: false,
     });
@@ -46,7 +51,15 @@ export function Conveyor({
       else session.readUnit(unit.id);
     });
     return () => motion.stop();
-  }, [deadline, leaving, paused, position, remaining, session, unit.id]);
+  }, [
+    motionDeadlineMs,
+    leaving,
+    paused,
+    position,
+    remaining,
+    session,
+    unit.id,
+  ]);
   return (
     <>
       <View className="flex-row items-center justify-between">

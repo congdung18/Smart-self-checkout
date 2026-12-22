@@ -52,9 +52,10 @@ type ExitPreview struct {
 }
 
 type ScanStart struct {
-	Token    string    `json:"scan_token"`
-	FinishBy time.Time `json:"finish_by"`
-	MaxItems int       `json:"-"`
+	Token     string    `json:"scan_token"`
+	StartedAt time.Time `json:"-"`
+	FinishBy  time.Time `json:"finish_by"`
+	MaxItems  int       `json:"-"`
 }
 
 type ComparisonRow struct {

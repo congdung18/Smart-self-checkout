@@ -33,6 +33,7 @@ function setup(maxItems = 10) {
     start: jest.fn<typeof exitApi.start>().mockResolvedValue({
       token: randomId(),
       deadline: Date.now() + 30000,
+      motionDeadlineMs: performance.now() + 30000,
       maxItems,
     }),
     finish: jest.fn<typeof exitApi.finish>().mockResolvedValue(match),
@@ -287,6 +288,7 @@ test.each(['start', 'finish'])(
       api.start.mockResolvedValueOnce({
         token: randomId(),
         deadline: Date.now() + 30000,
+        motionDeadlineMs: performance.now() + 30000,
         maxItems: 2,
       });
     } else {
@@ -471,4 +473,41 @@ test('invalid JSON never causes a background submission loop', async () => {
   expect(storage.read()).toMatchObject({ state: 'PENDING' });
   await session.retryFinish();
   expect(state().phase).toBe('OPEN');
+});
+
+test('refresh after mismatch binds rescans to the receipt until cancellation', async () => {
+  const { session, api, scan, storage, create } = setup();
+  api.finish.mockResolvedValueOnce(mismatch);
+  await session.preview('receipt');
+  await scan(['B']);
+  session.stop();
+  const restored = create();
+  await restored.restore();
+  const other = { order: 'other', expires: Date.now() + 10000, maxItems: 2 };
+  api.preview.mockResolvedValueOnce(other);
+  await restored.preview('wrong');
+  expect(restored.store.getState()).toMatchObject({
+    phase: 'IDLE',
+    resume: { order_id: 'order' },
+  });
+  expect(api.products).toHaveBeenCalledTimes(1);
+  expect(storage.read()).toEqual({ state: 'RESCAN', order_id: 'order' });
+  await restored.preview('receipt');
+  expect(restored.store.getState()).toMatchObject({
+    phase: 'LOADING',
+    units: [],
+  });
+  await restored.restore();
+  expect(restored.store.getState()).toMatchObject({
+    resume: { order_id: 'order' },
+  });
+  expect(api.finish).toHaveBeenCalledTimes(1);
+  restored.reset();
+  expect(storage.read()).toBeNull();
+  api.preview.mockResolvedValueOnce(other);
+  await restored.preview('different receipt');
+  expect(restored.store.getState()).toMatchObject({
+    phase: 'LOADING',
+    receipt: { order: 'other' },
+  });
 });

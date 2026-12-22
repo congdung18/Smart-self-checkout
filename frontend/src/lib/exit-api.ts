@@ -79,12 +79,32 @@ function nonempty(value: unknown) {
   return typeof value === 'string' && value.trim() ? value : invalid();
 }
 function timestamp(value: unknown) {
-  const time = Date.parse(nonempty(value));
+  const raw = nonempty(value);
+  if (!validExitTimestamp(raw)) invalid();
+  const time = Date.parse(raw);
   return Number.isFinite(time) ? time : invalid();
 }
 // Mirror exitqr.LooksLikeExitPayload without authenticating the receipt.
 const exitTimestamp =
-  /^\d{4}-\d\d-\d\dT\d{1,2}:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:\d\d)$/;
+  /^(\d{4}-\d\d-\d\d)T(\d{1,2}):(\d\d):(\d\d)(?:[.,]\d+)?(?:Z|[+-](\d\d):(\d\d))$/;
+function validExitTimestamp(value: string) {
+  const parts = exitTimestamp.exec(value);
+  if (!parts) return false;
+  const [, date, hour, minute, second, zoneHour = '0', zoneMinute = '0'] =
+    parts;
+  // Round-trip the calendar date before applying any offset. JS normalizes Feb 30.
+  const day = new Date(date + 'T00:00:00Z');
+  return (
+    Number.isFinite(day.getTime()) &&
+    day.toISOString().startsWith(date) &&
+    Number(hour) < 24 &&
+    Number(minute) < 60 &&
+    Number(second) < 60 &&
+    // Go time.Parse permits inclusive bounds for the offset only.
+    Number(zoneHour) <= 24 &&
+    Number(zoneMinute) <= 60
+  );
+}
 const exitSignatureBytes = 16;
 function looksLikeExitPayload(code: string) {
   if (!code.startsWith('EXIT|')) return false;
@@ -92,7 +112,7 @@ function looksLikeExitPayload(code: string) {
   return (
     parts.length === 4 &&
     !!parts[1] &&
-    exitTimestamp.test(parts[2]) &&
+    validExitTimestamp(parts[2]) &&
     new TextEncoder().encode(parts[3]).length === exitSignatureBytes
   );
 }
@@ -159,13 +179,18 @@ export const exitApi = {
   async products(): Promise<Product[]> {
     const { items } = record(await request(base + '/products'));
     if (!Array.isArray(items)) invalid();
-    return items.map((item) => {
-      const { barcode, name } = record(item);
-      if (!validBarcode(barcode)) invalid();
-      return { barcode, name: nonempty(name) };
-    });
+    const products: Product[] = [];
+    for (const item of items) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const { barcode, name } = item;
+      if (validBarcode(barcode) && typeof name === 'string' && name.trim())
+        products.push({ barcode, name });
+    }
+    return products;
   },
   async start(qr: string, key: string) {
+    // Charge the whole round trip to the scan so a slow response never adds time.
+    const sentAtMs = performance.now();
     const { data, headers } = await requestWithHeaders(
       verify,
       'POST',
@@ -173,9 +198,13 @@ export const exitApi = {
       key,
     );
     const started = record(data);
+    const startedAt = timestamp(headers.get('X-Exit-Scan-Started-At'));
+    const deadline = timestamp(started.finish_by);
+    if (deadline <= startedAt) invalid();
     return {
       token: nonempty(started.scan_token),
-      deadline: timestamp(started.finish_by),
+      deadline,
+      motionDeadlineMs: sentAtMs + (deadline - startedAt),
       maxItems: requiredLimit(headers),
     };
   },

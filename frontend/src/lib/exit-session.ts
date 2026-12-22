@@ -21,6 +21,7 @@ type Scan = Batch & {
   key: string;
   token: string;
   deadline: number;
+  motionDeadlineMs: number;
   read: string[];
 };
 export type ExitState =
@@ -64,11 +65,19 @@ export function createExitSession(
     transition({ phase: 'RESTORING' });
   }
 
+  function resumeRescan(order_id: string) {
+    idle('Dán lại mã của cùng hóa đơn để tiếp tục.', {
+      order_id,
+      scanned_barcodes: [],
+    });
+  }
+
   function restore() {
     stop();
     try {
       const saved = storage.read();
       if (!saved) return idle();
+      if (saved.state === 'RESCAN') return resumeRescan(saved.order_id);
       if (saved.state === 'OPEN')
         return transition({
           phase: 'OPEN',
@@ -181,7 +190,7 @@ export function createExitSession(
         return load(batch, exitError(error));
       if (transient(error))
         load(batch, 'Chưa khởi động được. Hãy bắt đầu lại băng chuyền.');
-      else idle(exitError(error));
+      else clearSession(exitError(error));
     }
   }
 
@@ -297,7 +306,7 @@ export function createExitSession(
         storage.save({ state: 'OPEN', attempt_id: result.attempt });
         transition({ phase: 'OPEN', attempt: result.attempt, restored: false });
       } else {
-        storage.clear();
+        storage.save({ state: 'RESCAN', order_id: result.order });
         transition({
           phase: 'MISMATCH',
           order: result.order,
@@ -313,11 +322,7 @@ export function createExitSession(
   function rescan() {
     const result = current();
     if (result.phase !== 'MISMATCH') return;
-    if (!result.batch)
-      return idle('Dán lại mã của cùng hóa đơn để tiếp tục.', {
-        order_id: result.order,
-        scanned_barcodes: [],
-      });
+    if (!result.batch) return resumeRescan(result.order);
     load({ ...result.batch, units: [] });
   }
   return {

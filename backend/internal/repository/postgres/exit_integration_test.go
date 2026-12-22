@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -274,7 +275,7 @@ func TestPostgres_ExitScanLimit(t *testing.T) {
 	checkLimit := func(rec *httptest.ResponseRecorder, want string) {
 		t.Helper()
 		const header = "X-Exit-Max-Scan-Items"
-		if rec.Header().Get(header) != want || rec.Header().Get("Access-Control-Expose-Headers") != header {
+		if rec.Header().Get(header) != want || !slices.Contains(rec.Header().Values("Access-Control-Expose-Headers"), header) {
 			t.Fatalf("expected browser-visible scan limit %s, got %v", want, rec.Header())
 		}
 	}
@@ -289,6 +290,18 @@ func TestPostgres_ExitScanLimit(t *testing.T) {
 	var scan domain.ScanStart
 	if err := json.Unmarshal(start.Body.Bytes(), &scan); err != nil {
 		t.Fatal(err)
+	}
+	const startedHeader = "X-Exit-Scan-Started-At"
+	if !slices.Contains(start.Header().Values("Access-Control-Expose-Headers"), startedHeader) {
+		t.Fatal("scan start time is not visible to the browser")
+	}
+	claims, err := exitqr.VerifyScanToken(scan.Token, f.exitSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := time.Parse(time.RFC3339Nano, start.Header().Get(startedHeader))
+	if err != nil || !started.Equal(claims.StartedAt) || !scan.FinishBy.Equal(claims.FinishBy) {
+		t.Fatal("browser scan window differs from the signed window")
 	}
 	over := f.finish(key, scan.Token, f.barcode, f.barcode, f.barcode)
 	checkExit(t, over, 400, "INVALID_REQUEST")

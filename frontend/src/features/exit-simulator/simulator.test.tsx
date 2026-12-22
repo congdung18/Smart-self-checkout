@@ -2,6 +2,7 @@ import { expect, jest, test } from '@jest/globals';
 import { act, fireEvent, render } from '@testing-library/react-native';
 import { createExitSession } from '@/lib/exit-session';
 import { exitApi, InvalidExitResponse } from '@/lib/exit-api';
+import { motionDurationMs } from './conveyor';
 import { ExitSimulator } from './simulator';
 
 // The first render loads native components lazily when Jest has no transform cache.
@@ -144,6 +145,7 @@ test('catalog, manual entry and repositioning lead to a discrepancy and a clean 
       start: async () => ({
         token: randomId(),
         deadline: Date.now() + 60000,
+        motionDeadlineMs: performance.now() + 60000,
         maxItems: 1,
       }),
       finish,
@@ -188,6 +190,33 @@ test('catalog, manual entry and repositioning lead to a discrepancy and a clean 
     expect(screen.getByLabelText('Exit QR')).toBeTruthy();
   } finally {
     await screen.unmount();
+    jest.useRealTimers();
+  }
+});
+
+test('150 items fit the same server window even if the wall clock changes', () => {
+  jest.useFakeTimers();
+  try {
+    const windowMs = 120000;
+    const simulate = (skew: number) => {
+      const start = performance.now();
+      const deadline = start + windowMs;
+      for (let remaining = 150; remaining > 0; remaining--) {
+        jest.setSystemTime(remaining > 75 ? windowMs + skew : windowMs - skew);
+        for (const leaving of [false, true]) {
+          const duration = motionDurationMs(deadline, remaining, leaving);
+          expect(duration).toBeGreaterThan(0);
+          jest.advanceTimersByTime(Math.ceil(duration));
+        }
+      }
+      return performance.now() - start;
+    };
+    const elapsed = simulate(0);
+    expect(elapsed).toBeLessThan(windowMs);
+    expect(simulate(-windowMs)).toBe(elapsed);
+    expect(simulate(windowMs)).toBe(elapsed);
+    expect(motionDurationMs(performance.now() - 1, 1, true)).toBe(0);
+  } finally {
     jest.useRealTimers();
   }
 });

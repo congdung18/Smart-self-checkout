@@ -374,6 +374,7 @@
     }
   ],
   "exitSimulator": {
+    "scanStartHeader": "Khi start thành công, X-Exit-Scan-Started-At trả thời điểm bắt đầu (RFC3339 UTC) đã ký trong scan_token. Access-Control-Expose-Headers cho phép trình duyệt đọc giá trị này để tính thời lượng từ finish_by.",
     "scanLimitHeader": "Preview và start thành công trả X-Exit-Max-Scan-Items theo đơn. Nếu finish vượt giới hạn, HTTP 400 INVALID_REQUEST cũng trả header này để chỉnh lại lô với khóa mới. Trình duyệt đọc được header qua Access-Control-Expose-Headers.",
     "limits": "Mỗi lượt finish mới nhận từ 1 mã đến mức lớn hơn giữa EXIT_MAX_SCAN_ITEMS (mặc định 500) và tổng số món đã thanh toán trên đơn. Tính cả mã trùng, mỗi mã 1–64 ký tự sau khi trim. Vượt mức này trả 400 INVALID_REQUEST. Gửi lại đúng lượt đã lưu vẫn trả 200 khi giới hạn giảm. Đổi danh sách hoặc thứ tự với cùng khóa trả 409 IDEMPOTENCY_CONFLICT.",
     "transaction": "EXIT_TX_TIMEOUT_SECONDS (mặc định 3 giây) giới hạn giao dịch finish, kể cả lúc chờ khóa. Khi nhận 503, gửi lại cùng Idempotency-Key, scan_token và danh sách mã theo đúng thứ tự.",

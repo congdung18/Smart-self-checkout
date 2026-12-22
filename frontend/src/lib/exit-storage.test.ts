@@ -27,6 +27,8 @@ afterEach(() => {
 });
 
 test.each([
+  '{"state":"RESCAN","order_id":" "}',
+  '{"state":"RESCAN"}',
   '{',
   '[]',
   'null',
@@ -99,4 +101,12 @@ test('one storage entry holds pending or OPEN with no leftover scan', () => {
   expect(entries.size).toBe(1);
   expect(exitStorage.read()).toEqual({ state: 'OPEN', attempt_id: 'first' });
   expect([...entries.values()].join('')).not.toContain(pending.scan_token);
+});
+
+test('rescan persists only the receipt identity', () => {
+  const rescan = { state: 'RESCAN' as const, order_id: 'order' };
+  const extra = { ...rescan, qr: 'receipt', scanned_barcodes: ['A'] };
+  exitStorage.save(extra);
+  expect([...entries.values()].map((raw) => JSON.parse(raw))).toEqual([rescan]);
+  expect(exitStorage.read()).toEqual(rescan);
 });

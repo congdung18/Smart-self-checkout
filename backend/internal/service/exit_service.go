@@ -115,7 +115,7 @@ func (s *ExitService) Start(ctx context.Context, key, qr string) (*domain.ScanSt
 	if err != nil {
 		return nil, err
 	}
-	return &domain.ScanStart{Token: token, FinishBy: deadline, MaxItems: preview.MaxItems}, nil
+	return &domain.ScanStart{Token: token, StartedAt: now, FinishBy: deadline, MaxItems: preview.MaxItems}, nil
 }
 
 func normalizeScans(scans []string) ([]string, error) {

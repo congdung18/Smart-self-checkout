@@ -40,7 +40,12 @@ beforeEach(() => {
 
 test('preview, products, start and finish preserve the server contract and key', async () => {
   const deadline = new Date().toISOString();
-  const headers = new Headers({ 'X-Exit-Max-Scan-Items': '27' });
+  const headers = new Headers({
+    'X-Exit-Max-Scan-Items': '27',
+    'X-Exit-Scan-Started-At': new Date(
+      Date.parse(deadline) - 30000,
+    ).toISOString(),
+  });
   sendWithHeaders
     .mockResolvedValueOnce({
       headers,
@@ -62,6 +67,7 @@ test('preview, products, start and finish preserve the server contract and key',
   expect(await exitApi.start('receipt', pending.idempotency_key)).toEqual({
     token: pending.scan_token,
     deadline: Date.parse(deadline),
+    motionDeadlineMs: expect.any(Number),
     maxItems: 27,
   });
   expect(await exitApi.finish(pending)).toMatchObject({
@@ -99,6 +105,7 @@ test('rejects other receipt payloads but allows ordinary EXIT barcodes', () => {
   for (const time of [
     '2026-01-01T00:00:00Z',
     '2026-01-01T00:00:00.123+07:00',
+    '2024-02-29T3:00:00,123-07:00',
   ]) {
     expect(validBarcode(['EXIT', 'other', time, signature].join('|'))).toBe(
       false,
@@ -145,3 +152,71 @@ test('a valid discrepancy can contain an unknown item and an unscanned purchase'
   expect(result.matched).toBe(false);
   expect(result.rows[1]).toMatchObject({ status: 'UNEXPECTED', name: null });
 });
+
+test('a bad product does not hide other products or an impossible receipt date', async () => {
+  const signature = randomId().replaceAll('-', '').slice(0, 16);
+  const code = (time: string) => ['EXIT', 'sku', time, signature].join('|');
+  const ordinary = { barcode: 'A', name: 'Milk' };
+  const unusual = { barcode: code('2026-02-30T00:00:00Z'), name: 'Tea' };
+  expect(validBarcode(unusual.barcode)).toBe(true);
+  send.mockResolvedValueOnce({
+    items: [
+      ordinary,
+      null,
+      { barcode: 'B', name: ' ' },
+      { barcode: '', name: 'Sugar' },
+      { barcode: code('2024-02-29T00:00:00Z'), name: 'Receipt' },
+      unusual,
+    ],
+  });
+  expect(await exitApi.products()).toEqual([ordinary, unusual]);
+  send.mockResolvedValueOnce({ items: null });
+  await expect(exitApi.products()).rejects.toBeInstanceOf(InvalidExitResponse);
+});
+
+test('start measures the server window from request dispatch despite client clock skew', async () => {
+  jest.useFakeTimers();
+  try {
+    const start = Date.now();
+    const duration = 120000;
+    jest.setSystemTime(start - duration);
+    const sent = performance.now();
+    sendWithHeaders.mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(350);
+      return {
+        headers: new Headers({
+          'X-Exit-Max-Scan-Items': '150',
+          'X-Exit-Scan-Started-At': new Date(start).toISOString(),
+        }),
+        data: {
+          scan_token: pending.scan_token,
+          finish_by: new Date(start + duration).toISOString(),
+        },
+      };
+    });
+    const scan = await exitApi.start('receipt', pending.idempotency_key);
+    expect(scan.motionDeadlineMs).toBe(sent + duration);
+    jest.setSystemTime(start + duration);
+    expect(scan.motionDeadlineMs - performance.now()).toBe(duration - 350);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test.each([null, 'bad', '2026-02-30T00:00:00Z', '2026-04-01T00:00:00Z'])(
+  'rejects a missing, invalid or non-positive server scan window (%s)',
+  async (value) => {
+    const headers = new Headers({ 'X-Exit-Max-Scan-Items': '2' });
+    if (value !== null) headers.set('X-Exit-Scan-Started-At', value);
+    sendWithHeaders.mockResolvedValueOnce({
+      headers,
+      data: {
+        scan_token: pending.scan_token,
+        finish_by: '2026-04-01T00:00:00Z',
+      },
+    });
+    await expect(
+      exitApi.start('receipt', pending.idempotency_key),
+    ).rejects.toBeInstanceOf(InvalidExitResponse);
+  },
+);
