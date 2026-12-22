@@ -44,6 +44,7 @@ test(
     await act(async () => {
       response.resolve({
         matched: true,
+        checkedAt: Date.now(),
         attempt: randomId(),
         order: 'order',
         rows: [],
@@ -95,6 +96,7 @@ test('a damaged response keeps the batch locked until a manual retry succeeds', 
     .mockRejectedValueOnce(new InvalidExitResponse())
     .mockResolvedValueOnce({
       matched: true,
+      checkedAt: Date.now(),
       attempt: randomId(),
       order: 'order',
       rows: [],
@@ -121,6 +123,7 @@ test('catalog, manual entry and repositioning lead to a discrepancy and a clean 
   };
   const finish = jest.fn<typeof exitApi.finish>().mockResolvedValue({
     matched: false,
+    checkedAt: Date.now(),
     attempt: randomId(),
     order: 'order',
     rows: [

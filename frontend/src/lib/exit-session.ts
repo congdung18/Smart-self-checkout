@@ -17,7 +17,12 @@ import { CorruptExitEntry, exitStorage } from './exit-storage';
 
 export type Unit = Product & { id: string; unreadable: boolean };
 type Receipt = { qr: string; order: string; expires: number; maxItems: number };
-type Batch = { receipt: Receipt; products: Product[]; units: Unit[] };
+type Batch = {
+  receipt: Receipt;
+  products: Product[];
+  units: Unit[];
+  qrDeadlineMs?: number;
+};
 type Resume = Pick<Pending, 'order_id' | 'scanned_barcodes'>;
 type ScannedBatch = Batch & { qrDeadlineMs: number };
 type Scan = ScannedBatch & {
@@ -52,6 +57,17 @@ const storageError =
 const transient = (error: unknown) =>
   !(error instanceof ApiError) || error.status >= 500 || error.status === 408;
 
+// Each server timestamp gives an upper bound on expiry on our monotonic clock.
+// A delayed response (including a replay) can only move that bound later.
+// Keep the earliest bound for this QR, without charging it for request latency.
+function withQrDeadline(batch: Batch, serverTimeMs: number): ScannedBatch {
+  const bound = performance.now() + (batch.receipt.expires - serverTimeMs);
+  return {
+    ...batch,
+    qrDeadlineMs: Math.min(batch.qrDeadlineMs ?? Infinity, bound),
+  };
+}
+
 export function createExitSession(
   api = exitApi,
   storage = exitStorage,
@@ -67,6 +83,7 @@ export function createExitSession(
     transition({
       phase: 'LOADING',
       receipt: batch.receipt,
+      qrDeadlineMs: batch.qrDeadlineMs,
       products: batch.products,
       units: batch.units,
       message,
@@ -197,13 +214,9 @@ export function createExitSession(
       if (current() !== waiting) return;
       const receipt = { ...batch.receipt, maxItems };
       if (batch.units.length > maxItems) return load({ ...batch, receipt });
-      // Both timestamps come from the server. Anchor elapsed time on receipt
-      // so a slow start request cannot prematurely expire a valid QR.
-      const qrDeadlineMs = performance.now() + (receipt.expires - startedAt);
       transition({
-        ...batch,
+        ...withQrDeadline(batch, startedAt),
         receipt,
-        qrDeadlineMs,
         ...scan,
         key,
         phase: 'MOVING',
@@ -335,12 +348,13 @@ export function createExitSession(
         storage.save({ state: 'OPEN', attempt_id: result.attempt });
         transition({ phase: 'OPEN', attempt: result.attempt, restored: false });
       } else {
+        const rescanBatch = batch && withQrDeadline(batch, result.checkedAt);
         storage.save({ state: 'RESCAN', order_id: result.order });
         transition({
           phase: 'MISMATCH',
           order: result.order,
           rows: result.rows,
-          batch,
+          batch: rescanBatch,
         });
       }
     } catch {

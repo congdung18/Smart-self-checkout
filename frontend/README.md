@@ -49,7 +49,9 @@ Tab kiểm tra chỉ giữ mã ra cổng trong bộ nhớ. Khi chưa nhận đư
 
 Nếu sau khi tải lại, máy chủ báo vượt số món, dán lại mã của cùng hóa đơn để chỉnh lô vừa quét. Danh sách chờ chỉnh sửa chỉ còn trong bộ nhớ của trang. Phiên chờ của phiên bản cũ thiếu `order_id` cần xác thực lại.
 
-Khi hàng hóa sai lệch, tab chỉ lưu trạng thái `RESCAN` và `order_id`. Khi bạn chọn **Quét lại hàng hóa**, trình duyệt ước tính hạn QR từ `exit_expires_at`, `X-Exit-Scan-Started-At` và thời gian đã trôi qua kể từ lúc nhận phản hồi start. Nếu đã hết hạn, phiên kết thúc ngay. Nếu còn hạn, băng chuyền trở về lô trống, không gọi lại preview. Máy chủ kiểm tra lại khi bắt đầu lượt mới.
+Khi hàng hóa sai lệch, tab chỉ lưu trạng thái `RESCAN` và `order_id`. Trình duyệt dùng `performance.now()` để ước tính hạn QR từ `exit_expires_at` và hai mốc giờ máy chủ, `X-Exit-Scan-Started-At` của `start` và `checked_at` của `finish`. Tab giữ mốc hết hạn sớm nhất đã tính cho cùng QR để một phản hồi chậm hoặc kết quả gửi lại không kéo dài phiên.
+
+Khi bạn chọn **Quét lại hàng hóa**, tab kết thúc phiên nếu đã đến mốc này. Nếu còn hạn, băng chuyền trở về lô trống, không gọi lại `preview`. Nếu cả hai phản hồi đều bị trễ, thời điểm ước tính có thể muộn hơn thực tế. Máy chủ luôn kiểm tra lại hạn QR khi bắt đầu lượt mới.
 
 Sau khi tải lại trang, dán mã của cùng hóa đơn hoặc chọn **Hủy phiên** để chuyển sang đơn khác. Nếu preview xác nhận đúng hóa đơn đã qua cổng hoặc hết hạn, ứng dụng xóa phiên và cho phép nhập hóa đơn mới. Dán nhầm mã của đơn khác hoặc gặp lỗi mạng vẫn giữ phiên cũ.
 

@@ -74,6 +74,7 @@ test('preview, products, start and finish preserve the server contract and key',
   expect(await exitApi.finish(pending)).toMatchObject({
     matched: true,
     attempt: match.attempt_id,
+    checkedAt: Date.parse(match.checked_at),
   });
   expect(sendWithHeaders.mock.calls[1][3]).toBe(pending.idempotency_key);
   expect(send).toHaveBeenLastCalledWith(

@@ -235,7 +235,7 @@ export const exitApi = {
 
 function parseFinish(raw: unknown, barcodes: string[]) {
   const reply = responseRecord(raw);
-  timestamp(reply.checked_at);
+  const checkedAt = timestamp(reply.checked_at);
   const { result, comparison } = reply;
   if (
     (result !== 'MATCH' && result !== 'MISMATCH') ||
@@ -259,6 +259,7 @@ function parseFinish(raw: unknown, barcodes: string[]) {
     invalid();
   return {
     matched: result === 'MATCH',
+    checkedAt,
     attempt: nonempty(reply.attempt_id),
     order: nonempty(reply.order_id),
     rows,
