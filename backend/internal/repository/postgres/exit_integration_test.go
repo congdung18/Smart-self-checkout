@@ -269,6 +269,45 @@ func TestPostgres_ExitDeadlines(t *testing.T) {
 	checkExit(t, f.finish(key, token, f.barcode, f.barcode), 200, "")
 }
 
+type timedExitRepository struct {
+	domain.ExitRepository
+	countedAt time.Time
+}
+
+func (r *timedExitRepository) PaidUnitCount(ctx context.Context, id string) (int, error) {
+	count, err := r.ExitRepository.PaidUnitCount(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	// Use the same database clock as Start, without sleeping or locking order_items.
+	r.countedAt, _, err = r.ExitRepository.ExitState(ctx, id)
+	return count, err
+}
+
+func TestPostgres_ExitStartAfterScanLimitLookup(t *testing.T) {
+	f := setupExit(t)
+	repo := &timedExitRepository{ExitRepository: postgres.NewExitRepository(f.pool)}
+	const window = 2 * time.Second
+	svc := service.NewExitService(repo, f.txManager, service.ExitServiceConfig{
+		StoreID: "STORE-INT", SigningSecret: f.exitSecret, QRTTL: 30 * time.Minute,
+		ScanMaxDuration: window, MaxScanItems: 1, TxTimeout: 3 * time.Second,
+	})
+	start, err := svc.Start(context.Background(), f.key(), f.qr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := exitqr.VerifyScanToken(start.Token, f.exitSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repo.countedAt.IsZero() || claims.StartedAt.Before(repo.countedAt) {
+		t.Fatalf("scan started at %v before limit lookup completed at %v", claims.StartedAt, repo.countedAt)
+	}
+	if !start.FinishBy.Equal(claims.StartedAt.Add(window)) || !claims.FinishBy.Equal(start.FinishBy) {
+		t.Fatal("scan must receive the full window in both response and token")
+	}
+}
+
 func TestPostgres_ExitScanLimit(t *testing.T) {
 	f := setupExitWithLimits(t, 3, 3*time.Second)
 	checkLimit := func(rec *httptest.ResponseRecorder, want string) {

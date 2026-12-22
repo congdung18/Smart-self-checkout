@@ -80,6 +80,11 @@ func (s *ExitService) validateQR(ctx context.Context, qr string) (*domain.ExitPr
 	if !paidAt.Equal(order.PaidAt.Truncate(time.Second)) {
 		return nil, time.Time{}, domain.ErrExitQR
 	}
+	limit, err := s.scanLimit(ctx, id)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	// Check expiry and start the scan window after the potentially slow item count.
 	now, err := s.available(ctx, id)
 	if err != nil {
 		return nil, time.Time{}, err
@@ -87,10 +92,6 @@ func (s *ExitService) validateQR(ctx context.Context, qr string) (*domain.ExitPr
 	expiry := order.PaidAt.UTC().Add(s.cfg.QRTTL)
 	if !now.Before(expiry) {
 		return nil, time.Time{}, domain.ErrExitExpired
-	}
-	limit, err := s.scanLimit(ctx, id)
-	if err != nil {
-		return nil, time.Time{}, err
 	}
 	return &domain.ExitPreview{OrderID: id, ExpiresAt: expiry, MaxItems: limit}, now, nil
 }
