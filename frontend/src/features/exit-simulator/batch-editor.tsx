@@ -26,7 +26,19 @@ export function BatchEditor({
       timer = setTimeout(schedule, Math.min(Math.ceil(remaining), 2 ** 31 - 1));
     }
     schedule();
-    return () => clearTimeout(timer);
+    const resume = () => {
+      if (!document.hidden) void session.checkLoading();
+    };
+    if (typeof document === 'undefined') return () => clearTimeout(timer);
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('pageshow', resume);
+    window.addEventListener('focus', resume);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('pageshow', resume);
+      window.removeEventListener('focus', resume);
+    };
   }, [phase, latestExpiryMs, session]);
   const code = manual.trim();
   const { maxItems } = batch.receipt;

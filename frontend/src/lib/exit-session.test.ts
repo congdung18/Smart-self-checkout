@@ -935,3 +935,49 @@ test('the loading timer cannot cancel a scan already accepted by the server', as
   expect(state().phase).toBe('OPEN');
   expect(api.finish).toHaveBeenCalledTimes(1);
 });
+
+test.each(['rescan', 'add', 'resume'])(
+  'after sleep %s checks the server even when performance.now stopped',
+  async (action) => {
+    jest.useFakeTimers();
+    const { session, api, state, expires, scan, storage } = setup();
+    api.finish.mockResolvedValueOnce(mismatch);
+    await session.preview('receipt');
+    await scan(['B']);
+    if (action !== 'rescan') await session.rescan();
+    const previous = performance.now();
+    jest.setSystemTime(expires + 1000);
+    expect(performance.now()).toBe(previous);
+    api.serverTime.mockResolvedValueOnce(expires + 1000);
+    if (action === 'rescan') await session.rescan();
+    if (action === 'resume') await session.checkLoading();
+    if (action === 'add') await session.add('A');
+    expect(state()).toMatchObject({
+      phase: 'IDLE',
+      message: expect.stringContaining('hết hạn'),
+    });
+    expect(storage.read()).toBeNull();
+    expect(api.serverTime).toHaveBeenCalledTimes(1);
+  },
+);
+
+test('moving the wall clock forward alone never expires a valid QR', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, expires, scan } = setup();
+  api.finish.mockResolvedValueOnce(mismatch);
+  await session.preview('receipt');
+  await scan(['B']);
+  jest.setSystemTime(expires + 90000);
+  api.serverTime
+    .mockRejectedValueOnce(Error('offline'))
+    .mockResolvedValueOnce(expires - 2000);
+  await session.rescan();
+  expect(state().phase).toBe('MISMATCH');
+  await session.rescan();
+  session.add('A');
+  expect(state()).toMatchObject({
+    phase: 'LOADING',
+    units: [{ barcode: 'A' }],
+  });
+  expect(api.serverTime).toHaveBeenCalledTimes(2);
+});
