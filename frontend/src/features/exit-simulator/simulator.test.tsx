@@ -139,7 +139,9 @@ test('catalog, manual entry and repositioning lead to a discrepancy and a clean 
   });
   const session = createExitSession(
     {
+      serverTime: async () => Date.now(),
       preview: async () => ({
+        serverTime: Date.now(),
         order: 'order',
         expires: Date.now() + 60000,
         maxItems: 1,

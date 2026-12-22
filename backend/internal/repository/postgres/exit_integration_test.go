@@ -337,6 +337,44 @@ func TestPostgres_ExitStartAfterScanLimitLookup(t *testing.T) {
 	}
 }
 
+func TestPostgres_ExitClockHeaders(t *testing.T) {
+	f := setupExit(t)
+	db := postgres.NewExitRepository(f.pool)
+	databaseTime := func() time.Time {
+		t.Helper()
+		now, _, err := db.ExitState(context.Background(), f.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return now
+	}
+	before := databaseTime()
+	preview := f.preview(f.qr)
+	checkExit(t, preview, http.StatusOK, "")
+	var body map[string]any
+	if err := json.Unmarshal(preview.Body.Bytes(), &body); err != nil || len(body) != 2 || body["order_id"] != f.id || body["exit_expires_at"] == nil {
+		t.Fatal("preview must keep the existing two-field JSON contract")
+	}
+	head := httptest.NewRecorder()
+	f.api.ServeHTTP(head, httptest.NewRequest(http.MethodHead, exitPath+"products", nil))
+	if head.Code != http.StatusOK || head.Body.Len() != 0 {
+		t.Fatalf("clock probe: status %d, body %d bytes", head.Code, head.Body.Len())
+	}
+	after := databaseTime()
+	const header = "X-Exit-Server-Time"
+	for _, rec := range []*httptest.ResponseRecorder{preview, head} {
+		h := rec.Header()
+		if h.Get("Cache-Control") != "no-store" || !slices.Contains(h.Values("Access-Control-Expose-Headers"), header) {
+			t.Fatalf("missing fresh browser-visible clock: %v", h)
+		}
+		at, err := time.Parse(time.RFC3339Nano, h.Get(header))
+		if err != nil || at.Before(before) || at.After(after) {
+			t.Fatalf("invalid database clock sample %q", h.Get(header))
+		}
+		before = at
+	}
+}
+
 func TestPostgres_ExitScanLimit(t *testing.T) {
 	f := setupExitWithLimits(t, 3, 3*time.Second)
 	checkLimit := func(rec *httptest.ResponseRecorder, want string) {

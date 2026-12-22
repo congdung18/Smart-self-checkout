@@ -173,7 +173,13 @@ function comparisonRow(raw: unknown): Comparison {
     status: status as Comparison['status'],
   };
 }
+const serverTimeHeader = 'X-Exit-Server-Time';
+
 export const exitApi = {
+  async serverTime() {
+    const { headers } = await requestWithHeaders(base + '/products', 'HEAD');
+    return timestamp(headers.get(serverTimeHeader));
+  },
   async preview(qr: string) {
     const { data, headers } = await requestWithHeaders(
       base + '/preview',
@@ -187,6 +193,7 @@ export const exitApi = {
       order: nonempty(preview.order_id),
       expires: timestamp(preview.exit_expires_at),
       maxItems: requiredLimit(headers),
+      serverTime: timestamp(headers.get(serverTimeHeader)),
     };
   },
   async products(): Promise<Product[]> {

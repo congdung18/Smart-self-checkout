@@ -21,11 +21,11 @@ type Batch = {
   receipt: Receipt;
   products: Product[];
   units: Unit[];
-  qrDeadlineMs?: number;
+  earliestExpiryMs: number;
+  latestExpiryMs: number;
 };
 type Resume = Pick<Pending, 'order_id' | 'scanned_barcodes'>;
-type ScannedBatch = Batch & { qrDeadlineMs: number };
-type Scan = ScannedBatch & {
+type Scan = Batch & {
   key: string;
   token: string;
   deadline: number;
@@ -41,14 +41,16 @@ export type ExitState =
   | {
       phase: 'RETRY_FINISH';
       pending: Pending;
-      batch?: ScannedBatch;
+      batch?: Batch;
       message: string;
     }
   | {
       phase: 'MISMATCH';
+      checkingExpiry?: boolean;
+      message?: string;
       order: string;
       rows: Comparison[];
-      batch?: ScannedBatch;
+      batch?: Batch;
     }
   | { phase: 'OPEN'; attempt: string; restored: boolean };
 
@@ -57,14 +59,25 @@ const storageError =
 const transient = (error: unknown) =>
   !(error instanceof ApiError) || error.status >= 500 || error.status === 408;
 
-// Each server timestamp gives an upper bound on expiry on our monotonic clock.
-// A delayed response (including a replay) can only move that bound later.
-// Keep the earliest bound for this QR, without charging it for request latency.
-function withQrDeadline(batch: Batch, serverTimeMs: number): ScannedBatch {
-  const bound = performance.now() + (batch.receipt.expires - serverTimeMs);
+// The database sampled its clock between dispatch and receipt. Intersect those
+// intervals for the same QR. A replayed finish can predate dispatch, so its
+// checked_at can tighten only the upper bound.
+function withQrDeadline(
+  batch: Batch,
+  serverTimeMs: number,
+  sentAtMs?: number,
+): Batch {
+  const remaining = batch.receipt.expires - serverTimeMs;
   return {
     ...batch,
-    qrDeadlineMs: Math.min(batch.qrDeadlineMs ?? Infinity, bound),
+    earliestExpiryMs:
+      sentAtMs === undefined
+        ? batch.earliestExpiryMs
+        : Math.max(batch.earliestExpiryMs, sentAtMs + remaining),
+    latestExpiryMs: Math.min(
+      batch.latestExpiryMs,
+      performance.now() + remaining,
+    ),
   };
 }
 
@@ -83,7 +96,8 @@ export function createExitSession(
     transition({
       phase: 'LOADING',
       receipt: batch.receipt,
-      qrDeadlineMs: batch.qrDeadlineMs,
+      earliestExpiryMs: batch.earliestExpiryMs,
+      latestExpiryMs: batch.latestExpiryMs,
       products: batch.products,
       units: batch.units,
       message,
@@ -147,9 +161,10 @@ export function createExitSession(
     const { resume } = state;
     const waiting = { phase: 'PREVIEWING' } as const;
     transition(waiting);
-    let receipt: Awaited<ReturnType<typeof api.preview>>;
+    const sentAtMs = performance.now();
+    let previewed: Awaited<ReturnType<typeof api.preview>>;
     try {
-      receipt = await api.preview(qr);
+      previewed = await api.preview(qr);
     } catch (error) {
       if (current() !== waiting) return;
       if (resume && terminalPreviewOrder(qr, error) === resume.order_id)
@@ -157,6 +172,9 @@ export function createExitSession(
       return idle(exitError(error), resume);
     }
     if (current() !== waiting) return;
+    const { serverTime, ...receipt } = previewed;
+    const remaining = receipt.expires - serverTime;
+    const latestExpiryMs = performance.now() + remaining;
     if (resume && receipt.order !== resume.order_id)
       return idle('Hãy dán mã của đúng hóa đơn đang quét.', resume);
     try {
@@ -164,7 +182,13 @@ export function createExitSession(
       if (current() !== waiting) return;
       const units =
         resume?.scanned_barcodes.map((code) => unitFor(products, code)) ?? [];
-      load({ receipt: { ...receipt, qr }, products, units });
+      load({
+        receipt: { ...receipt, qr },
+        earliestExpiryMs: sentAtMs + remaining,
+        latestExpiryMs,
+        products,
+        units,
+      });
     } catch (error) {
       if (current() === waiting) idle(exitError(error), resume);
     }
@@ -207,15 +231,17 @@ export function createExitSession(
     transition(waiting);
     try {
       const key = newId();
+      const sentAtMs = performance.now();
       const { maxItems, startedAt, ...scan } = await api.start(
         batch.receipt.qr,
         key,
       );
       if (current() !== waiting) return;
+      const observed = withQrDeadline(batch, startedAt, sentAtMs);
       const receipt = { ...batch.receipt, maxItems };
-      if (batch.units.length > maxItems) return load({ ...batch, receipt });
+      if (batch.units.length > maxItems) return load({ ...observed, receipt });
       transition({
-        ...withQrDeadline(batch, startedAt),
+        ...observed,
         receipt,
         ...scan,
         key,
@@ -264,7 +290,8 @@ export function createExitSession(
     };
     return verify(pending, {
       receipt: scan.receipt,
-      qrDeadlineMs: scan.qrDeadlineMs,
+      earliestExpiryMs: scan.earliestExpiryMs,
+      latestExpiryMs: scan.latestExpiryMs,
       products: scan.products,
       units: scan.units,
     });
@@ -277,7 +304,7 @@ export function createExitSession(
   }
 
   // Keep the original key and scan order until the server returns a definitive result.
-  async function verify(pending: Pending, batch?: ScannedBatch, retries = 0) {
+  async function verify(pending: Pending, batch?: Batch, retries = 0) {
     const waiting = { phase: 'VERIFYING' } as const;
     transition(waiting);
     function pause(message: string) {
@@ -362,13 +389,32 @@ export function createExitSession(
     }
   }
 
-  function rescan() {
+  async function rescan() {
     const result = current();
-    if (result.phase !== 'MISMATCH') return;
+    if (result.phase !== 'MISMATCH' || result.checkingExpiry) return;
     if (!result.batch) return resumeRescan(result.order);
-    if (performance.now() >= result.batch.qrDeadlineMs)
-      return clearSession(expiredQRMessage);
-    load({ ...result.batch, units: [] });
+    let batch = result.batch;
+    let now = performance.now();
+    // A fresh clock sample is needed only inside the uncertainty interval.
+    if (now >= batch.earliestExpiryMs && now < batch.latestExpiryMs) {
+      const waiting = { ...result, checkingExpiry: true, message: undefined };
+      transition(waiting);
+      const sentAtMs = performance.now();
+      const serverTime = await api.serverTime().catch(() => undefined);
+      if (current() !== waiting) return;
+      if (serverTime !== undefined)
+        batch = withQrDeadline(batch, serverTime, sentAtMs);
+      now = performance.now();
+    }
+
+    if (now >= batch.latestExpiryMs) return clearSession(expiredQRMessage);
+    if (now < batch.earliestExpiryMs) return load({ ...batch, units: [] });
+    // A failed or delayed probe is not proof that the QR is still valid.
+    transition({
+      ...result,
+      batch,
+      message: 'Chưa xác định được hạn mã ra cổng. Hãy thử quét lại hàng hóa.',
+    });
   }
   return {
     store,

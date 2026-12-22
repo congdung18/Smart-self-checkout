@@ -41,6 +41,9 @@ func TestExitQRValidation(t *testing.T) {
 
 func TestExitRoutesDefaultOff(t *testing.T) {
 	router := handler.NewRouter(nil, nil, nil)
+	if rec := doHTTPReq(router, http.MethodHead, "/api/v1/exit-simulator/products", ""); rec.Code != http.StatusNotFound {
+		t.Errorf("disabled simulator exposed its clock: %d", rec.Code)
+	}
 	for _, path := range []string{"/orders/demo/pay", "/exit-simulator/preview", "/exit-simulator/verify", "/exit-simulator/products"} {
 		method := http.MethodPost
 		if path == "/exit-simulator/products" {

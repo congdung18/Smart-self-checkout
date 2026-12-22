@@ -74,6 +74,7 @@ func NewRouter(
 		}
 		if cfg.exit != nil {
 			api.Get("/exit-simulator/products", cfg.exit.Products)
+			api.Head("/exit-simulator/products", cfg.exit.HeadProducts)
 			api.Post("/exit-simulator/preview", cfg.exit.Preview)
 			api.Post("/exit-simulator/verify", cfg.exit.Verify)
 		}

@@ -49,9 +49,9 @@ Tab kiểm tra chỉ giữ mã ra cổng trong bộ nhớ. Khi chưa nhận đư
 
 Nếu sau khi tải lại, máy chủ báo vượt số món, dán lại mã của cùng hóa đơn để chỉnh lô vừa quét. Danh sách chờ chỉnh sửa chỉ còn trong bộ nhớ của trang. Phiên chờ của phiên bản cũ thiếu `order_id` cần xác thực lại.
 
-Khi hàng hóa sai lệch, tab chỉ lưu trạng thái `RESCAN` và `order_id`. Trình duyệt dùng `performance.now()` để ước tính hạn QR từ `exit_expires_at` và hai mốc giờ máy chủ, `X-Exit-Scan-Started-At` của `start` và `checked_at` của `finish`. Tab giữ mốc hết hạn sớm nhất đã tính cho cùng QR để một phản hồi chậm hoặc kết quả gửi lại không kéo dài phiên.
+Khi hàng hóa sai lệch, tab chỉ lưu trạng thái `RESCAN` và `order_id`. Lần `preview` đầu tiên trả giờ PostgreSQL trong header `X-Exit-Server-Time`. Trình duyệt dùng `performance.now()` lúc gửi và nhận để tính khoảng thời gian QR có thể hết hạn. Mốc `X-Exit-Scan-Started-At` thu hẹp khoảng này. Vì `finish` có thể trả lại kết quả đã lưu, `checked_at` chỉ giúp xác định thời điểm hết hạn muộn nhất.
 
-Khi bạn chọn **Quét lại hàng hóa**, tab kết thúc phiên nếu đã đến mốc này. Nếu còn hạn, băng chuyền trở về lô trống, không gọi lại `preview`. Nếu cả hai phản hồi đều bị trễ, thời điểm ước tính có thể muộn hơn thực tế. Máy chủ luôn kiểm tra lại hạn QR khi bắt đầu lượt mới.
+Khi chọn **Quét lại hàng hóa**, tab kết thúc phiên nếu QR đã hết hạn hoặc trả về lô trống nếu QR còn hạn. Chỉ khi chưa xác định được do độ trễ, tab dùng `HEAD /exit-simulator/products` để lấy giờ PostgreSQL mới. Yêu cầu này không gửi QR, tải danh mục hay tạo lượt quét. Nếu chưa xác định được hạn sau lần kiểm tra, tab giữ màn hình sai lệch để bạn thử lại hoặc hủy phiên. Máy chủ vẫn kiểm tra hạn khi bắt đầu lượt mới.
 
 Sau khi tải lại trang, dán mã của cùng hóa đơn hoặc chọn **Hủy phiên** để chuyển sang đơn khác. Nếu preview xác nhận đúng hóa đơn đã qua cổng hoặc hết hạn, ứng dụng xóa phiên và cho phép nhập hóa đơn mới. Dán nhầm mã của đơn khác hoặc gặp lỗi mạng vẫn giữ phiên cũ.
 

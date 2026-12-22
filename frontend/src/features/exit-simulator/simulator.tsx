@@ -38,9 +38,11 @@ function ReceiptInput({ session }: { session: ExitSession }) {
 
 function Differences({
   rows,
+  checkingExpiry,
   session,
 }: {
   rows: Comparison[];
+  checkingExpiry?: boolean;
   session: ExitSession;
 }) {
   return (
@@ -50,7 +52,11 @@ function Differences({
       </Text>
       <Text>Điều chỉnh hàng hóa rồi quét lại toàn bộ các món.</Text>
       <View className="flex-row flex-wrap gap-3">
-        <Action title="Quét lại hàng hóa" onPress={session.rescan} />
+        <Action
+          title={checkingExpiry ? 'Đang kiểm tra hạn mã…' : 'Quét lại hàng hóa'}
+          disabled={checkingExpiry}
+          onPress={session.rescan}
+        />
         <Action subtle title="Hủy phiên" onPress={session.reset} />
       </View>
       {rows.map((row) => (
@@ -150,7 +156,11 @@ export function ExitSimulator({
             </>
           )}
           {state.phase === 'MISMATCH' && (
-            <Differences rows={state.rows} session={session} />
+            <Differences
+              rows={state.rows}
+              checkingExpiry={state.checkingExpiry}
+              session={session}
+            />
           )}
           {state.phase === 'OPEN' && (
             <>

@@ -68,47 +68,47 @@ func (s *ExitService) available(ctx context.Context, id string) (time.Time, erro
 	return now, nil
 }
 
-func (s *ExitService) validateQR(ctx context.Context, qr string) (*domain.ExitPreview, time.Time, error) {
+func (s *ExitService) ServerTime(ctx context.Context) (time.Time, error) {
+	return s.repo.ServerTime(ctx)
+}
+
+func (s *ExitService) Preview(ctx context.Context, qr string) (*domain.ExitPreview, error) {
 	id, paidAt, err := exitqr.VerifyExitToken(qr, s.cfg.SigningSecret)
 	if err != nil || strings.ContainsRune(id, 0) {
-		return nil, time.Time{}, domain.ErrExitQR
+		return nil, domain.ErrExitQR
 	}
 	order, err := s.paidOrder(ctx, id, false)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
 	if !paidAt.Equal(order.PaidAt.Truncate(time.Second)) {
-		return nil, time.Time{}, domain.ErrExitQR
+		return nil, domain.ErrExitQR
 	}
 	limit, err := s.scanLimit(ctx, id)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
 	// Check expiry and start the scan window after the potentially slow item count.
 	now, err := s.available(ctx, id)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
 	expiry := order.PaidAt.UTC().Add(s.cfg.QRTTL)
 	if !now.Before(expiry) {
-		return nil, time.Time{}, domain.ErrExitExpired
+		return nil, domain.ErrExitExpired
 	}
-	return &domain.ExitPreview{OrderID: id, ExpiresAt: expiry, MaxItems: limit}, now, nil
-}
-
-func (s *ExitService) Preview(ctx context.Context, qr string) (*domain.ExitPreview, error) {
-	preview, _, err := s.validateQR(ctx, qr)
-	return preview, err
+	return &domain.ExitPreview{OrderID: id, ExpiresAt: expiry, ServerTime: now, MaxItems: limit}, nil
 }
 
 func (s *ExitService) Start(ctx context.Context, key, qr string) (*domain.ScanStart, error) {
 	if !uuidV4.MatchString(key) {
 		return nil, domain.ErrExitRequest
 	}
-	preview, now, err := s.validateQR(ctx, qr)
+	preview, err := s.Preview(ctx, qr)
 	if err != nil {
 		return nil, err
 	}
+	now := preview.ServerTime
 	deadline := now.Add(s.cfg.ScanMaxDuration)
 	token, err := exitqr.SignScanToken(exitqr.ScanClaims{
 		OrderID: preview.OrderID, StoreID: s.cfg.StoreID, Key: strings.ToLower(key), StartedAt: now, FinishBy: deadline,

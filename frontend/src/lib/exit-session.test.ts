@@ -33,8 +33,10 @@ function setup(maxItems = 10) {
     preview: jest.fn<typeof exitApi.preview>().mockResolvedValue({
       order: 'order',
       expires,
+      serverTime: serverNow,
       maxItems,
     }),
+    serverTime: jest.fn<typeof exitApi.serverTime>(),
     products: jest
       .fn<typeof exitApi.products>()
       .mockResolvedValue([{ barcode: 'A', name: 'Milk' }]),
@@ -259,7 +261,12 @@ test('rate limiting and a reduced limit after reload allow correction only for t
   const restored = create();
   await restored.restore();
   expect(storage.read()).toBeNull();
-  const preview = { order: 'order', expires: Date.now() + 10000, maxItems: 2 };
+  const preview = {
+    order: 'order',
+    expires: Date.now() + 10000,
+    serverTime: Date.now(),
+    maxItems: 2,
+  };
   api.preview
     .mockResolvedValueOnce({ ...preview, order: 'other' })
     .mockResolvedValueOnce(preview);
@@ -493,7 +500,12 @@ test('refresh after mismatch binds rescans to the receipt until cancellation', a
   session.stop();
   const restored = create();
   await restored.restore();
-  const other = { order: 'other', expires: Date.now() + 10000, maxItems: 2 };
+  const other = {
+    order: 'other',
+    expires: Date.now() + 10000,
+    serverTime: Date.now(),
+    maxItems: 2,
+  };
   api.preview.mockResolvedValueOnce(other);
   await restored.preview('wrong');
   expect(restored.store.getState()).toMatchObject({
@@ -522,54 +534,67 @@ test('refresh after mismatch binds rescans to the receipt until cancellation', a
   });
 });
 
+function delayScan(
+  api: ReturnType<typeof setup>['api'],
+  {
+    requestMs = 0,
+    startMs = 0,
+    finishMs = 0,
+  }: {
+    requestMs?: number;
+    startMs?: number;
+    finishMs?: number;
+  },
+) {
+  api.start.mockImplementationOnce(async () => {
+    const sentAtMs = performance.now();
+    jest.advanceTimersByTime(requestMs);
+    const startedAt = Date.now();
+    jest.advanceTimersByTime(startMs);
+    return {
+      token: randomId(),
+      startedAt,
+      deadline: startedAt + 30000,
+      motionDeadlineMs: sentAtMs + 30000,
+      maxItems: 10,
+    };
+  });
+  api.finish.mockImplementationOnce(async () => {
+    const checkedAt = Date.now();
+    jest.advanceTimersByTime(finishMs);
+    return { ...mismatch, checkedAt };
+  });
+}
+
 test.each([
-  { delay: 'start response', offsetMs: 500, expected: 'IDLE' },
-  { delay: 'start request', offsetMs: -500, expected: 'LOADING' },
-  { delay: 'finish response', offsetMs: 500, expected: 'IDLE' },
-  { delay: 'both responses on a second scan', offsetMs: 500, expected: 'IDLE' },
+  { delay: { startMs: 3500 }, offsetMs: 500, repeat: false },
+  { delay: { requestMs: 3500 }, offsetMs: -500, repeat: false },
+  { delay: { finishMs: 3500 }, offsetMs: 500, repeat: false },
+  { delay: { startMs: 3500, finishMs: 3500 }, offsetMs: 610, repeat: false },
+  { delay: { startMs: 3500, finishMs: 3500 }, offsetMs: 500, repeat: true },
 ])(
-  'delaying $delay leaves rescan at expiry $offsetMs ms in $expected',
-  async ({ delay, offsetMs, expected }) => {
+  'rescan at expiry $offsetMs ms with delays $delay and repeat=$repeat',
+  async ({ delay, offsetMs, repeat }) => {
     jest.useFakeTimers();
     const { session, api, storage, state, scan, expires } = setup();
     await session.preview('receipt');
-    const repeat = delay === 'both responses on a second scan';
     if (repeat) {
       api.finish.mockResolvedValueOnce({ ...mismatch, checkedAt: Date.now() });
       await scan(['B']);
-      session.rescan();
+      await session.rescan();
     }
 
-    const delayMs = 3500;
-    api.start.mockImplementationOnce(async () => {
-      const sentAtMs = performance.now();
-      if (delay === 'start request') jest.advanceTimersByTime(delayMs);
-      const startedAt = Date.now();
-      if (repeat || delay === 'start response')
-        jest.advanceTimersByTime(delayMs);
-      return {
-        token: randomId(),
-        startedAt,
-        deadline: startedAt + 30000,
-        motionDeadlineMs: sentAtMs + 30000,
-        maxItems: 10,
-      };
-    });
-    api.finish.mockImplementationOnce(async () => {
-      const checkedAt = Date.now();
-      if (repeat || delay === 'finish response')
-        jest.advanceTimersByTime(delayMs);
-      return { ...mismatch, checkedAt };
-    });
-
+    delayScan(api, delay);
     await scan(['B']);
     expect(state().phase).toBe('MISMATCH');
     jest.advanceTimersByTime(expires + offsetMs - Date.now());
-    session.rescan();
+    await session.rescan();
 
+    const expected = offsetMs < 0 ? 'LOADING' : 'IDLE';
     expect(state().phase).toBe(expected);
     expect(api.preview).toHaveBeenCalledTimes(1);
     expect(api.start).toHaveBeenCalledTimes(repeat ? 2 : 1);
+    expect(api.serverTime).not.toHaveBeenCalled();
     if (expected === 'IDLE') {
       expect(state()).toMatchObject({
         message: expect.stringContaining('hết hạn'),
@@ -581,6 +606,101 @@ test.each([
     }
   },
 );
+
+// One second each way on preview and start makes the expiry uncertain by
+// one second in either direction. Finish adds no tighter upper bound.
+async function nearExpiry(offsetMs: number) {
+  jest.useFakeTimers();
+  const fixture = setup();
+  const { session, api, scan, expires } = fixture;
+  const latency = 1000;
+  api.preview.mockImplementationOnce(async () => {
+    jest.advanceTimersByTime(latency);
+    const serverTime = Date.now();
+    jest.advanceTimersByTime(latency);
+    return { order: 'order', expires, maxItems: 10, serverTime };
+  });
+  delayScan(api, { requestMs: latency, startMs: latency, finishMs: latency });
+  await session.preview('receipt');
+  await scan(['B']);
+  jest.advanceTimersByTime(expires + offsetMs - Date.now());
+  return fixture;
+}
+
+test.each([-500, 0, 610])(
+  'an uncertain first rescan at expiry %i ms checks only the database clock',
+  async (offsetMs) => {
+    const { session, api, state, storage, expires } =
+      await nearExpiry(offsetMs);
+    api.serverTime.mockResolvedValueOnce(expires + offsetMs);
+    jest.setSystemTime(Date.now() + 120000);
+    await session.rescan();
+    expect(api.serverTime).toHaveBeenCalledTimes(1);
+    expect(api.preview).toHaveBeenCalledTimes(1);
+    expect(api.products).toHaveBeenCalledTimes(1);
+    expect(api.start).toHaveBeenCalledTimes(1);
+    expect(api.finish).toHaveBeenCalledTimes(1);
+    if (offsetMs < 0) {
+      expect(state()).toMatchObject({
+        phase: 'LOADING',
+        units: [],
+        receipt: { qr: 'receipt' },
+      });
+    } else {
+      expect(state()).toMatchObject({
+        phase: 'IDLE',
+        message: expect.stringContaining('hết hạn'),
+      });
+      expect(storage.read()).toBeNull();
+    }
+  },
+);
+
+test('an unavailable clock keeps the mismatch retryable and never reloads the QR', async () => {
+  const { session, api, state, storage } = await nearExpiry(-500);
+  api.serverTime
+    .mockRejectedValueOnce(new ApiError(503))
+    .mockResolvedValueOnce(Date.now());
+  await session.rescan();
+  expect(state()).toMatchObject({
+    phase: 'MISMATCH',
+    message: expect.any(String),
+  });
+  expect(storage.read()).toEqual({ state: 'RESCAN', order_id: 'order' });
+  await session.rescan();
+  expect(state().phase).toBe('LOADING');
+  expect(api.preview).toHaveBeenCalledTimes(1);
+});
+
+test('an old clock sample arriving across expiry cannot re-enable loading', async () => {
+  const { session, api, state, storage, expires } = await nearExpiry(-500);
+  api.serverTime.mockImplementationOnce(async () => {
+    const sampled = Date.now();
+    jest.advanceTimersByTime(800);
+    return sampled;
+  });
+  await session.rescan();
+  expect(state().phase).toBe('MISMATCH');
+  api.serverTime.mockResolvedValueOnce(expires + 300);
+  await session.rescan();
+  expect(state().phase).toBe('IDLE');
+  expect(storage.read()).toBeNull();
+});
+
+test('duplicate rescan and a late clock response after cancellation have no effect', async () => {
+  const { session, api, state, storage } = await nearExpiry(-500);
+  const pending = Promise.withResolvers<number>();
+  api.serverTime.mockReturnValueOnce(pending.promise);
+  const checking = session.rescan();
+  await session.rescan();
+  expect(api.serverTime).toHaveBeenCalledTimes(1);
+  expect(state()).toMatchObject({ phase: 'MISMATCH', checkingExpiry: true });
+  session.reset();
+  pending.resolve(Date.now());
+  await checking;
+  expect(state().phase).toBe('IDLE');
+  expect(storage.read()).toBeNull();
+});
 
 test('rescan ends at the server QR expiry even with a slow client clock', async () => {
   jest.useFakeTimers();
@@ -638,6 +758,7 @@ test.each([
     api.preview.mockResolvedValueOnce({
       order: 'next',
       expires: Date.now() + 10000,
+      serverTime: Date.now(),
       maxItems: 2,
     });
     await restored.preview(receiptFor('next'));

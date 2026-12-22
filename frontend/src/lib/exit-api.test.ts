@@ -42,6 +42,7 @@ test('preview, products, start and finish preserve the server contract and key',
   const deadline = new Date().toISOString();
   const headers = new Headers({
     'X-Exit-Max-Scan-Items': '27',
+    'X-Exit-Server-Time': new Date(Date.parse(deadline) - 60000).toISOString(),
     'X-Exit-Scan-Started-At': new Date(
       Date.parse(deadline) - 30000,
     ).toISOString(),
@@ -61,6 +62,7 @@ test('preview, products, start and finish preserve the server contract and key',
   expect(await exitApi.preview('receipt')).toEqual({
     order: 'order',
     expires: Date.parse(deadline),
+    serverTime: Date.parse(deadline) - 60000,
     maxItems: 27,
   });
   expect(await exitApi.products()).toEqual([{ barcode: 'A', name: 'Milk' }]);
@@ -89,11 +91,47 @@ test('preview, products, start and finish preserve the server contract and key',
   );
 });
 
+test('the clock probe sends no QR, order or idempotency key', async () => {
+  const now = new Date();
+  sendWithHeaders.mockResolvedValueOnce({
+    headers: new Headers({ 'X-Exit-Server-Time': now.toISOString() }),
+    data: null,
+  });
+  expect(await exitApi.serverTime()).toBe(now.getTime());
+  expect(sendWithHeaders).toHaveBeenCalledWith(
+    '/exit-simulator/products',
+    'HEAD',
+  );
+});
+
+test.each([null, 'invalid'])(
+  'rejects an unusable server clock header (%s)',
+  async (value) => {
+    const headers = new Headers({ 'X-Exit-Max-Scan-Items': '2' });
+    if (value !== null) headers.set('X-Exit-Server-Time', value);
+    sendWithHeaders
+      .mockResolvedValueOnce({
+        headers,
+        data: { order_id: 'order', exit_expires_at: new Date().toISOString() },
+      })
+      .mockResolvedValueOnce({ headers, data: null });
+    await expect(exitApi.preview('receipt')).rejects.toBeInstanceOf(
+      InvalidExitResponse,
+    );
+    await expect(exitApi.serverTime()).rejects.toBeInstanceOf(
+      InvalidExitResponse,
+    );
+  },
+);
+
 test.each(['', '0', '-1', '1.5', '1e4', '9007199254740992'])(
   'rejects an invalid batch limit %s',
   async (value) => {
     sendWithHeaders.mockResolvedValueOnce({
-      headers: new Headers({ 'X-Exit-Max-Scan-Items': value }),
+      headers: new Headers({
+        'X-Exit-Max-Scan-Items': value,
+        'X-Exit-Server-Time': new Date().toISOString(),
+      }),
       data: { order_id: 'order', exit_expires_at: new Date().toISOString() },
     });
     await expect(exitApi.preview('receipt')).rejects.toBeInstanceOf(
