@@ -5,6 +5,8 @@ import {
   exitApi,
   InvalidExitResponse,
   exitError,
+  expiredQRMessage,
+  terminalPreviewOrder,
   scanLimit,
   validBarcode,
   type Comparison,
@@ -15,7 +17,13 @@ import { CorruptExitEntry, exitStorage } from './exit-storage';
 
 export type Unit = Product & { id: string; unreadable: boolean };
 type Receipt = { qr: string; order: string; expires: number; maxItems: number };
-type Batch = { receipt: Receipt; products: Product[]; units: Unit[] };
+type Batch = {
+  receipt: Receipt;
+  products: Product[];
+  units: Unit[];
+  earliestExpiryMs: number;
+  latestExpiryMs: number;
+};
 type Resume = Pick<Pending, 'order_id' | 'scanned_barcodes'>;
 type Scan = Batch & {
   key: string;
@@ -30,14 +38,48 @@ export type ExitState =
   | (Batch & { phase: 'LOADING' | 'STARTING'; message?: string })
   | (Scan & { phase: 'MOVING' | 'PAUSED' | 'CLEARING' })
   | { phase: 'VERIFYING'; message?: string }
-  | { phase: 'RETRY_FINISH'; pending: Pending; batch?: Batch; message: string }
-  | { phase: 'MISMATCH'; order: string; rows: Comparison[]; batch?: Batch }
+  | {
+      phase: 'RETRY_FINISH';
+      pending: Pending;
+      batch?: Batch;
+      message: string;
+    }
+  | {
+      phase: 'MISMATCH';
+      checkingExpiry?: boolean;
+      message?: string;
+      order: string;
+      rows: Comparison[];
+      batch?: Batch;
+    }
   | { phase: 'OPEN'; attempt: string; restored: boolean };
 
 const storageError =
   'Không truy cập được phiên đã lưu. Hãy kiểm tra bộ nhớ trình duyệt rồi thử lại.';
 const transient = (error: unknown) =>
   !(error instanceof ApiError) || error.status >= 500 || error.status === 408;
+
+// The database sampled its clock between dispatch and receipt. Intersect those
+// intervals for the same QR. A replayed finish can predate dispatch, so its
+// checked_at can tighten only the upper bound.
+function withQrDeadline(
+  batch: Batch,
+  serverTimeMs: number,
+  sentAtMs?: number,
+): Batch {
+  const remaining = batch.receipt.expires - serverTimeMs;
+  return {
+    ...batch,
+    earliestExpiryMs:
+      sentAtMs === undefined
+        ? batch.earliestExpiryMs
+        : Math.max(batch.earliestExpiryMs, sentAtMs + remaining),
+    latestExpiryMs: Math.min(
+      batch.latestExpiryMs,
+      performance.now() + remaining,
+    ),
+  };
+}
 
 export function createExitSession(
   api = exitApi,
@@ -54,6 +96,8 @@ export function createExitSession(
     transition({
       phase: 'LOADING',
       receipt: batch.receipt,
+      earliestExpiryMs: batch.earliestExpiryMs,
+      latestExpiryMs: batch.latestExpiryMs,
       products: batch.products,
       units: batch.units,
       message,
@@ -117,16 +161,34 @@ export function createExitSession(
     const { resume } = state;
     const waiting = { phase: 'PREVIEWING' } as const;
     transition(waiting);
+    const sentAtMs = performance.now();
+    let previewed: Awaited<ReturnType<typeof api.preview>>;
     try {
-      const receipt = await api.preview(qr);
+      previewed = await api.preview(qr);
+    } catch (error) {
       if (current() !== waiting) return;
-      if (resume && receipt.order !== resume.order_id)
-        return idle('Hãy dán mã của đúng hóa đơn đang quét.', resume);
+      if (resume && terminalPreviewOrder(qr, error) === resume.order_id)
+        return clearSession(exitError(error));
+      return idle(exitError(error), resume);
+    }
+    if (current() !== waiting) return;
+    const { serverTime, ...receipt } = previewed;
+    const remaining = receipt.expires - serverTime;
+    const latestExpiryMs = performance.now() + remaining;
+    if (resume && receipt.order !== resume.order_id)
+      return idle('Hãy dán mã của đúng hóa đơn đang quét.', resume);
+    try {
       const products = await api.products();
       if (current() !== waiting) return;
       const units =
         resume?.scanned_barcodes.map((code) => unitFor(products, code)) ?? [];
-      load({ receipt: { ...receipt, qr }, products, units });
+      load({
+        receipt: { ...receipt, qr },
+        earliestExpiryMs: sentAtMs + remaining,
+        latestExpiryMs,
+        products,
+        units,
+      });
     } catch (error) {
       if (current() === waiting) idle(exitError(error), resume);
     }
@@ -169,12 +231,17 @@ export function createExitSession(
     transition(waiting);
     try {
       const key = newId();
-      const { maxItems, ...scan } = await api.start(batch.receipt.qr, key);
+      const sentAtMs = performance.now();
+      const { maxItems, startedAt, ...scan } = await api.start(
+        batch.receipt.qr,
+        key,
+      );
       if (current() !== waiting) return;
+      const observed = withQrDeadline(batch, startedAt, sentAtMs);
       const receipt = { ...batch.receipt, maxItems };
-      if (batch.units.length > maxItems) return load({ ...batch, receipt });
+      if (batch.units.length > maxItems) return load({ ...observed, receipt });
       transition({
-        ...batch,
+        ...observed,
         receipt,
         ...scan,
         key,
@@ -223,6 +290,8 @@ export function createExitSession(
     };
     return verify(pending, {
       receipt: scan.receipt,
+      earliestExpiryMs: scan.earliestExpiryMs,
+      latestExpiryMs: scan.latestExpiryMs,
       products: scan.products,
       units: scan.units,
     });
@@ -306,12 +375,13 @@ export function createExitSession(
         storage.save({ state: 'OPEN', attempt_id: result.attempt });
         transition({ phase: 'OPEN', attempt: result.attempt, restored: false });
       } else {
+        const rescanBatch = batch && withQrDeadline(batch, result.checkedAt);
         storage.save({ state: 'RESCAN', order_id: result.order });
         transition({
           phase: 'MISMATCH',
           order: result.order,
           rows: result.rows,
-          batch,
+          batch: rescanBatch,
         });
       }
     } catch {
@@ -319,11 +389,32 @@ export function createExitSession(
     }
   }
 
-  function rescan() {
+  async function rescan() {
     const result = current();
-    if (result.phase !== 'MISMATCH') return;
+    if (result.phase !== 'MISMATCH' || result.checkingExpiry) return;
     if (!result.batch) return resumeRescan(result.order);
-    load({ ...result.batch, units: [] });
+    let batch = result.batch;
+    let now = performance.now();
+    // A fresh clock sample is needed only inside the uncertainty interval.
+    if (now >= batch.earliestExpiryMs && now < batch.latestExpiryMs) {
+      const waiting = { ...result, checkingExpiry: true, message: undefined };
+      transition(waiting);
+      const sentAtMs = performance.now();
+      const serverTime = await api.serverTime().catch(() => undefined);
+      if (current() !== waiting) return;
+      if (serverTime !== undefined)
+        batch = withQrDeadline(batch, serverTime, sentAtMs);
+      now = performance.now();
+    }
+
+    if (now >= batch.latestExpiryMs) return clearSession(expiredQRMessage);
+    if (now < batch.earliestExpiryMs) return load({ ...batch, units: [] });
+    // A failed or delayed probe is not proof that the QR is still valid.
+    transition({
+      ...result,
+      batch,
+      message: 'Chưa xác định được hạn mã ra cổng. Hãy thử quét lại hàng hóa.',
+    });
   }
   return {
     store,

@@ -29,10 +29,11 @@ export type Comparison = {
   delta: number;
   status: keyof typeof statusLabels;
 };
+export const expiredQRMessage = 'Mã ra cổng đã hết hạn.';
 const messages: Record<string, string> = {
   INVALID_EXIT_QR: 'Mã ra cổng không hợp lệ.',
   ORDER_NOT_PAID: 'Đơn hàng chưa thanh toán.',
-  EXIT_QR_EXPIRED: 'Mã ra cổng đã hết hạn.',
+  EXIT_QR_EXPIRED: expiredQRMessage,
   SCAN_DEADLINE_EXCEEDED: 'Đã hết thời gian quét. Vui lòng bắt đầu lại.',
   EXIT_ALREADY_CONFIRMED: 'Đơn hàng đã qua cổng.',
   STORE_MISMATCH: 'Mã thuộc cửa hàng khác.',
@@ -106,15 +107,27 @@ function validExitTimestamp(value: string) {
   );
 }
 const exitSignatureBytes = 16;
-function looksLikeExitPayload(code: string) {
-  if (!code.startsWith('EXIT|')) return false;
+function exitPayloadOrder(code: string) {
+  if (!code.startsWith('EXIT|')) return;
   const parts = code.split('|');
-  return (
+  if (
     parts.length === 4 &&
-    !!parts[1] &&
+    parts[1] &&
     validExitTimestamp(parts[2]) &&
     new TextEncoder().encode(parts[3]).length === exitSignatureBytes
-  );
+  )
+    return parts[1];
+}
+
+// Preview returns these codes only after verifying the submitted QR.
+// Use its order ID solely to correlate that response with the saved session.
+export function terminalPreviewOrder(qr: string, error: unknown) {
+  if (!(error instanceof ApiError)) return;
+  if (
+    (error.status === 409 && error.detail === 'EXIT_ALREADY_CONFIRMED') ||
+    (error.status === 410 && error.detail === 'EXIT_QR_EXPIRED')
+  )
+    return exitPayloadOrder(qr);
 }
 
 export function validBarcode(code: unknown): code is string {
@@ -127,7 +140,7 @@ export function validBarcode(code: unknown): code is string {
     !code.endsWith('\u0085') &&
     !code.includes('\0') &&
     Array.from(code).length <= barcodeMaxLength &&
-    !looksLikeExitPayload(code)
+    exitPayloadOrder(code) === undefined
   );
 }
 function comparisonRow(raw: unknown): Comparison {
@@ -160,7 +173,13 @@ function comparisonRow(raw: unknown): Comparison {
     status: status as Comparison['status'],
   };
 }
+const serverTimeHeader = 'X-Exit-Server-Time';
+
 export const exitApi = {
+  async serverTime() {
+    const { headers } = await requestWithHeaders(base + '/products', 'HEAD');
+    return timestamp(headers.get(serverTimeHeader));
+  },
   async preview(qr: string) {
     const { data, headers } = await requestWithHeaders(
       base + '/preview',
@@ -174,6 +193,7 @@ export const exitApi = {
       order: nonempty(preview.order_id),
       expires: timestamp(preview.exit_expires_at),
       maxItems: requiredLimit(headers),
+      serverTime: timestamp(headers.get(serverTimeHeader)),
     };
   },
   async products(): Promise<Product[]> {
@@ -203,6 +223,7 @@ export const exitApi = {
     if (deadline <= startedAt) invalid();
     return {
       token: nonempty(started.scan_token),
+      startedAt,
       deadline,
       motionDeadlineMs: sentAtMs + (deadline - startedAt),
       maxItems: requiredLimit(headers),
@@ -221,7 +242,7 @@ export const exitApi = {
 
 function parseFinish(raw: unknown, barcodes: string[]) {
   const reply = responseRecord(raw);
-  timestamp(reply.checked_at);
+  const checkedAt = timestamp(reply.checked_at);
   const { result, comparison } = reply;
   if (
     (result !== 'MATCH' && result !== 'MISMATCH') ||
@@ -245,6 +266,7 @@ function parseFinish(raw: unknown, barcodes: string[]) {
     invalid();
   return {
     matched: result === 'MATCH',
+    checkedAt,
     attempt: nonempty(reply.attempt_id),
     order: nonempty(reply.order_id),
     rows,

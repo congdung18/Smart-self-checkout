@@ -46,9 +46,10 @@ type ExitOrder struct {
 }
 
 type ExitPreview struct {
-	OrderID   string    `json:"order_id"`
-	ExpiresAt time.Time `json:"exit_expires_at"`
-	MaxItems  int       `json:"-"`
+	OrderID    string    `json:"order_id"`
+	ExpiresAt  time.Time `json:"exit_expires_at"`
+	ServerTime time.Time `json:"-"`
+	MaxItems   int       `json:"-"`
 }
 
 type ScanStart struct {
@@ -77,6 +78,7 @@ type ExitAttempt struct {
 }
 
 type ExitRepository interface {
+	ServerTime(context.Context) (time.Time, error)
 	ActiveProducts(context.Context) ([]ExitProduct, error)
 	ExitOrder(ctx context.Context, orderID string, lock bool) (ExitOrder, error)
 	ExitState(ctx context.Context, orderID string) (now time.Time, confirmedAt *time.Time, err error)

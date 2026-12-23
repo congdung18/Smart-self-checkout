@@ -145,18 +145,22 @@ export async function requestWithHeaders(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   try {
+    const head = method === 'HEAD';
     const response = await fetch(config.api + path, {
       method,
+      cache: head ? 'no-store' : undefined,
       signal: controller.signal,
       headers: {
-        'Content-Type': 'application/json',
+        ...(!head && { 'Content-Type': 'application/json' }),
         ...(key ? { 'Idempotency-Key': key } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (!response.ok) {
       const body =
-        response.status < 500 ? await response.json().catch(() => null) : null;
+        !head && response.status < 500
+          ? await response.json().catch(() => null)
+          : null;
       throw new ApiError(
         response.status,
         typeof body?.error === 'string' ? body.error : undefined,
@@ -164,7 +168,7 @@ export async function requestWithHeaders(
         response.headers,
       );
     }
-    const data = response.status === 204 ? null : await response.json();
+    const data = head || response.status === 204 ? null : await response.json();
     return { data, headers: response.headers };
   } finally {
     clearTimeout(timer);

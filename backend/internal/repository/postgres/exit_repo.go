@@ -22,6 +22,12 @@ func exitDBError(err error) error {
 	return err
 }
 
+func (r *ExitRepository) ServerTime(ctx context.Context) (time.Time, error) {
+	var now time.Time
+	err := getDB(ctx, r.pool).QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now)
+	return now.UTC(), exitDBError(err)
+}
+
 func (r *ExitRepository) ActiveProducts(ctx context.Context) ([]domain.ExitProduct, error) {
 	rows, err := getDB(ctx, r.pool).Query(ctx, `SELECT barcode, name FROM products WHERE is_active ORDER BY barcode`)
 	if err != nil {

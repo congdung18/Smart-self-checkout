@@ -30,6 +30,7 @@ type VerifyRequest struct {
 }
 
 type ExitService interface {
+	ServerTime(context.Context) (time.Time, error)
 	Products(context.Context) ([]domain.ExitProduct, error)
 	Preview(context.Context, string) (*domain.ExitPreview, error)
 	Start(context.Context, string, string) (*domain.ScanStart, error)
@@ -84,6 +85,22 @@ func decodeExit(w http.ResponseWriter, r *http.Request, request any) bool {
 	return dec.Decode(request) == nil && dec.Decode(&struct{}{}) == io.EOF
 }
 
+func setServerTime(w http.ResponseWriter, now time.Time) {
+	w.Header().Set("Cache-Control", "no-store")
+	setScanHeader(w, "X-Exit-Server-Time", now.UTC().Format(time.RFC3339Nano))
+}
+
+// A HEAD request samples the same database clock without fetching the catalog or a receipt.
+func (h *ExitHandler) HeadProducts(w http.ResponseWriter, r *http.Request) {
+	now, err := h.service.ServerTime(r.Context())
+	if err != nil {
+		respondExitError(w, err)
+		return
+	}
+	setServerTime(w, now)
+	w.WriteHeader(http.StatusOK)
+}
+
 func (h *ExitHandler) Products(w http.ResponseWriter, r *http.Request) {
 	items, err := h.service.Products(r.Context())
 	if err != nil {
@@ -105,6 +122,7 @@ func (h *ExitHandler) Preview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setScanLimit(w, preview.MaxItems)
+	setServerTime(w, preview.ServerTime)
 	RespondJSON(w, http.StatusOK, preview)
 }
 
