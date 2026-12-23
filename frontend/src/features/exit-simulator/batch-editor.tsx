@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Pressable, ScrollView, View } from 'react-native';
 import { Text } from '@/components/ui/text';
 import { Input } from '@/components/ui/input';
@@ -15,17 +15,44 @@ export function BatchEditor({
   session: ExitSession;
 }) {
   const [manual, setManual] = useState('');
+  const { phase, latestExpiryMs, checkingExpiry } = batch;
+  useEffect(() => {
+    if (phase !== 'LOADING' || !Number.isFinite(latestExpiryMs)) return;
+    // Long QR lifetimes may exceed the browser's signed 32-bit timer limit.
+    let timer: ReturnType<typeof setTimeout>;
+    function schedule() {
+      const remaining = latestExpiryMs - performance.now();
+      if (remaining <= 0) return session.checkLoading();
+      timer = setTimeout(schedule, Math.min(Math.ceil(remaining), 2 ** 31 - 1));
+    }
+    schedule();
+    const resume = () => {
+      if (!document.hidden) void session.checkLoading();
+    };
+    if (typeof document === 'undefined') return () => clearTimeout(timer);
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('pageshow', resume);
+    window.addEventListener('focus', resume);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('pageshow', resume);
+      window.removeEventListener('focus', resume);
+    };
+  }, [phase, latestExpiryMs, session]);
   const code = manual.trim();
   const { maxItems } = batch.receipt;
   const full = batch.units.length >= maxItems;
+  const locked = full || !!checkingExpiry;
   const excess = batch.units.length - maxItems;
-  function addManual() {
-    if (full || !validBarcode(code)) return;
-    session.add(code);
-    setManual('');
+  async function addManual() {
+    if (locked || !validBarcode(code)) return;
+    if (await session.add(code))
+      setManual((value) => (value === manual ? '' : value));
   }
   return (
     <>
+      {checkingExpiry && <Text>Đang kiểm tra hạn mã…</Text>}
       <Text variant="muted">
         Đơn {batch.receipt.order} · Mã có hiệu lực đến{' '}
         {new Date(batch.receipt.expires).toLocaleTimeString('vi-VN')}
@@ -39,7 +66,7 @@ export function BatchEditor({
               accessibilityLabel="Mã vạch thủ công"
               placeholder="Nhập mã vạch"
               autoComplete="off"
-              editable={!full}
+              editable={!locked}
               autoCapitalize="none"
               autoCorrect={false}
               value={manual}
@@ -48,7 +75,7 @@ export function BatchEditor({
             />
             <Action
               title="Thêm"
-              disabled={full || !validBarcode(code)}
+              disabled={locked || !validBarcode(code)}
               onPress={addManual}
             />
           </View>
@@ -61,8 +88,8 @@ export function BatchEditor({
                 key={product.barcode}
                 role="button"
                 accessibilityLabel={'Thêm ' + product.name}
-                disabled={full}
-                accessibilityState={{ disabled: full }}
+                disabled={locked}
+                accessibilityState={{ disabled: locked }}
                 onPress={() => session.add(product.barcode)}
                 className="flex-row items-center gap-3 border-b border-border px-2 py-3 hover:bg-muted"
               >
@@ -104,6 +131,7 @@ export function BatchEditor({
                     role="button"
                     accessibilityLabel={'Mô phỏng lỗi đọc món ' + (index + 1)}
                     accessibilityState={{ selected: unit.unreadable }}
+                    disabled={checkingExpiry}
                     onPress={() => session.edit(unit.id, 'toggle-read-error')}
                     className="py-2"
                   >
@@ -120,6 +148,7 @@ export function BatchEditor({
                   <Pressable
                     role="button"
                     accessibilityLabel={'Xóa món ' + (index + 1)}
+                    disabled={checkingExpiry}
                     onPress={() => session.edit(unit.id, 'remove')}
                     className="p-2"
                   >
@@ -131,7 +160,7 @@ export function BatchEditor({
           </ScrollView>
           <Action
             title="Bắt đầu băng chuyền"
-            disabled={!batch.units.length || excess > 0}
+            disabled={!!checkingExpiry || !batch.units.length || excess > 0}
             onPress={() => void session.start()}
           />
         </View>

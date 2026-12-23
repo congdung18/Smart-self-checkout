@@ -56,9 +56,11 @@ test('preview, products, start and finish preserve the server contract and key',
       headers,
       data: { scan_token: pending.scan_token, finish_by: deadline },
     });
-  send
-    .mockResolvedValueOnce({ items: [{ barcode: 'A', name: 'Milk' }] })
-    .mockResolvedValueOnce(match);
+  send.mockResolvedValueOnce({ items: [{ barcode: 'A', name: 'Milk' }] });
+  sendWithHeaders.mockResolvedValueOnce({
+    data: match,
+    headers: new Headers(),
+  });
   expect(await exitApi.preview('receipt')).toEqual({
     order: 'order',
     expires: Date.parse(deadline),
@@ -79,7 +81,7 @@ test('preview, products, start and finish preserve the server contract and key',
     checkedAt: Date.parse(match.checked_at),
   });
   expect(sendWithHeaders.mock.calls[1][3]).toBe(pending.idempotency_key);
-  expect(send).toHaveBeenLastCalledWith(
+  expect(sendWithHeaders).toHaveBeenLastCalledWith(
     '/exit-simulator/verify',
     'POST',
     {
@@ -105,7 +107,7 @@ test('the clock probe sends no QR, order or idempotency key', async () => {
 });
 
 test.each([null, 'invalid'])(
-  'rejects an unusable server clock header (%s)',
+  'only a legacy preview may omit the clock header (%s)',
   async (value) => {
     const headers = new Headers({ 'X-Exit-Max-Scan-Items': '2' });
     if (value !== null) headers.set('X-Exit-Server-Time', value);
@@ -115,9 +117,16 @@ test.each([null, 'invalid'])(
         data: { order_id: 'order', exit_expires_at: new Date().toISOString() },
       })
       .mockResolvedValueOnce({ headers, data: null });
-    await expect(exitApi.preview('receipt')).rejects.toBeInstanceOf(
-      InvalidExitResponse,
-    );
+    if (value === null) {
+      expect(await exitApi.preview('receipt')).toMatchObject({
+        order: 'order',
+        serverTime: undefined,
+      });
+    } else {
+      await expect(exitApi.preview('receipt')).rejects.toBeInstanceOf(
+        InvalidExitResponse,
+      );
+    }
     await expect(exitApi.serverTime()).rejects.toBeInstanceOf(
       InvalidExitResponse,
     );
@@ -166,31 +175,49 @@ test.each([
   { ...match, result: 'MISMATCH' },
   { ...match, comparison: [{ ...row, status: 'EXCESS' }] },
 ])('rejects an invalid finish response %#', async (reply) => {
-  send.mockResolvedValueOnce(reply);
+  sendWithHeaders.mockResolvedValueOnce({
+    data: reply,
+    headers: new Headers(),
+  });
   await expect(exitApi.finish(pending)).rejects.toBeInstanceOf(
     InvalidExitResponse,
   );
 });
 
 test('a valid discrepancy can contain an unknown item and an unscanned purchase', async () => {
-  send.mockResolvedValueOnce({
-    ...match,
-    result: 'MISMATCH',
-    comparison: [
-      { ...row, scanned: 0, delta: -2, status: 'MISSING' },
-      {
-        barcode: 'B',
-        product_name: null,
-        expected: 0,
-        scanned: 1,
-        delta: 1,
-        status: 'UNEXPECTED',
-      },
-    ],
+  sendWithHeaders.mockResolvedValueOnce({
+    headers: new Headers({ Allow: 'POST, HEAD, OPTIONS' }),
+    data: {
+      ...match,
+      result: 'MISMATCH',
+      comparison: [
+        { ...row, scanned: 0, delta: -2, status: 'MISSING' },
+        {
+          barcode: 'B',
+          product_name: null,
+          expected: 0,
+          scanned: 1,
+          delta: 1,
+          status: 'UNEXPECTED',
+        },
+      ],
+    },
   });
   const result = await exitApi.finish({ ...pending, scanned_barcodes: ['B'] });
   expect(result.matched).toBe(false);
   expect(result.rows[1]).toMatchObject({ status: 'UNEXPECTED', name: null });
+  sendWithHeaders.mockResolvedValueOnce({
+    headers: new Headers({ 'X-Exit-Server-Time': match.checked_at }),
+    data: null,
+  });
+  expect(await result.checkRescan?.()).toBe(Date.parse(match.checked_at));
+  expect(sendWithHeaders).toHaveBeenLastCalledWith(
+    '/exit-simulator/verify',
+    'HEAD',
+    undefined,
+    undefined,
+    pending.scan_token,
+  );
 });
 
 test('a bad product does not hide other products or an impossible receipt date', async () => {

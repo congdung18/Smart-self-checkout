@@ -5,6 +5,10 @@ import { exitApi, InvalidExitResponse } from '@/lib/exit-api';
 import { motionDurationMs } from './conveyor';
 import { ExitSimulator } from './simulator';
 
+jest.mock('@/lib/exit-openings', () => ({
+  claimOpening: async (_attempt: string, save: () => boolean) => save(),
+}));
+
 // The first render loads native components lazily when Jest has no transform cache.
 const initialRenderTimeoutMs = 30000;
 
@@ -194,6 +198,55 @@ test('catalog, manual entry and repositioning lead to a discrepancy and a clean 
     expect(screen.getByText('Băng chuyền · 0/1 món')).toBeTruthy();
     await press('Hủy phiên');
     expect(screen.getByLabelText('Exit QR')).toBeTruthy();
+  } finally {
+    await screen.unmount();
+    jest.useRealTimers();
+  }
+});
+
+test('a failed clock check keeps the manual barcode until a successful retry', async () => {
+  jest.useFakeTimers();
+  const now = Date.now();
+  const serverTime = jest
+    .fn<typeof exitApi.serverTime>()
+    .mockRejectedValueOnce(Error('offline'))
+    .mockResolvedValueOnce(now);
+  const session = createExitSession(
+    {
+      ...exitApi,
+      serverTime,
+      preview: async () => ({
+        serverTime: now,
+        order: 'order',
+        expires: now + 60000,
+        maxItems: 1,
+      }),
+      products: async () => [],
+    },
+    { read: () => null, save: () => {}, clear: () => {} },
+    () => 'unit',
+  );
+  const screen = await render(<ExitSimulator createSession={() => session} />);
+  try {
+    await fireEvent.changeText(screen.getByLabelText('Exit QR'), 'receipt');
+    await fireEvent.press(screen.getByLabelText('Xác thực mã'));
+    const input = () => screen.getByLabelText('Mã vạch thủ công');
+    await fireEvent.changeText(input(), ' B ');
+    jest.setSystemTime(now + 120000);
+    await fireEvent.press(screen.getByLabelText('Thêm'));
+    expect(serverTime).toHaveBeenCalledTimes(1);
+    expect(session.store.getState()).toMatchObject({
+      phase: 'LOADING',
+      units: [],
+    });
+    expect(input().props.value).toBe(' B ');
+
+    await fireEvent.press(screen.getByLabelText('Thêm'));
+    expect(serverTime).toHaveBeenCalledTimes(2);
+    expect(session.store.getState()).toMatchObject({
+      units: [{ barcode: 'B' }],
+    });
+    expect(input().props.value).toBe('');
   } finally {
     await screen.unmount();
     jest.useRealTimers();

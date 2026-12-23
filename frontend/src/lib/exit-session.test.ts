@@ -50,7 +50,14 @@ function setup(maxItems = 10) {
     finish: jest.fn<typeof exitApi.finish>().mockResolvedValue(match),
   };
   let serial = 0;
-  const create = () => createExitSession(api, storage, () => String(++serial));
+  const opened = new Set<string>();
+  const claim = jest.fn(async (attempt: string, isCurrent: () => boolean) => {
+    if (!isCurrent() || opened.has(attempt)) return false;
+    opened.add(attempt);
+    return true;
+  });
+  const create = () =>
+    createExitSession(api, storage, () => String(++serial), claim);
   const session = create();
   session.restore();
   const state = session.store.getState;
@@ -64,7 +71,7 @@ function setup(maxItems = 10) {
       await session.cleared(unit.id);
     }
   }
-  return { session, api, storage, create, state, scan, expires };
+  return { session, api, storage, create, state, scan, expires, claim };
 }
 afterEach(() => {
   jest.useRealTimers();
@@ -79,6 +86,26 @@ test('empty, invalid or removed units do not start the conveyor', async () => {
   await session.start();
   expect(api.start).not.toHaveBeenCalled();
   expect(validBarcode('X'.repeat(64))).toBe(true);
+});
+
+test('add reports success only for a unit accepted by the active batch', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, expires } = setup(1);
+  await session.preview('receipt');
+  expect(await session.add('receipt')).toBe(false);
+  jest.setSystemTime(expires + 1000);
+  const clock = Promise.withResolvers<number>();
+  api.serverTime.mockReturnValueOnce(clock.promise);
+  const pending = session.add('A');
+  expect(await session.add('A')).toBe(false);
+  session.reset();
+  await session.preview('another receipt');
+  clock.resolve(expires - 1000);
+  expect(await pending).toBe(false);
+  expect(state()).toMatchObject({ phase: 'LOADING', units: [] });
+  expect(await session.add('B')).toBe(true);
+  expect(await session.add('C')).toBe(false);
+  expect(state()).toMatchObject({ units: [{ barcode: 'B' }] });
 });
 
 test('a failed read stops at the same unit; equal barcodes and unknown items keep their order', async () => {
@@ -815,4 +842,397 @@ test('finish retries keep the original QR expiry until rescan', async () => {
     message: expect.stringContaining('hết hạn'),
   });
   expect(storage.read()).toBeNull();
+});
+
+test('retry after a failed cancellation removes the old RESCAN instead of restoring it', async () => {
+  const { session, storage, state } = setup();
+  storage.save({ state: 'RESCAN', order_id: 'order' });
+  await session.restore();
+  storage.clear.mockImplementationOnce(() => {
+    throw Error('temporary');
+  });
+  session.reset();
+  expect(state().phase).toBe('BLOCKED');
+  await session.restore();
+  expect(storage.clear).toHaveBeenCalledTimes(2);
+  expect(storage.read()).toBeNull();
+  expect(state()).toMatchObject({ phase: 'IDLE', resume: undefined });
+});
+
+test('a newer storage entry survives a retry of an earlier removal', async () => {
+  const { session, storage, state } = setup();
+  storage.save({ state: 'RESCAN', order_id: 'order' });
+  await session.restore();
+  storage.clear.mockImplementationOnce(() => {
+    throw Error('temporary');
+  });
+  session.reset();
+  storage.save({ state: 'OPEN', attempt_id: 'new' });
+  await session.restore();
+  expect(state()).toMatchObject({
+    phase: 'OPEN',
+    attempt: 'new',
+    restored: true,
+  });
+  expect(storage.clear).toHaveBeenCalledTimes(1);
+});
+
+test.each([false, true])(
+  'the QR can expire while the catalog loads (restoring=%s)',
+  async (restoring) => {
+    jest.useFakeTimers();
+    const { session, api, state, storage } = setup();
+    if (restoring) {
+      storage.save({ state: 'RESCAN', order_id: 'order' });
+      await session.restore();
+    }
+    const catalog =
+      Promise.withResolvers<Awaited<ReturnType<typeof api.products>>>();
+    api.products.mockReturnValueOnce(catalog.promise);
+    const loading = session.preview('receipt');
+    await Promise.resolve();
+    expect(api.products).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(10000);
+    catalog.resolve([]);
+    await loading;
+    expect(state()).toMatchObject({
+      phase: 'IDLE',
+      message: expect.stringContaining('hết hạn'),
+      resume: undefined,
+    });
+    expect(storage.read()).toBeNull();
+    expect(api.preview).toHaveBeenCalledTimes(1);
+    expect(api.start).not.toHaveBeenCalled();
+  },
+);
+
+test('a slow preview needs a clock check when the catalog arrives inside the expiry window', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, expires } = setup();
+  const serverTime = Date.now();
+  api.preview.mockImplementationOnce(async () => {
+    jest.advanceTimersByTime(10500);
+    return { order: 'order', expires, serverTime, maxItems: 1 };
+  });
+  api.serverTime.mockResolvedValueOnce(expires + 500);
+  await session.preview('receipt');
+  expect(state()).toMatchObject({
+    phase: 'IDLE',
+    message: expect.stringContaining('hết hạn'),
+  });
+  expect(api.preview).toHaveBeenCalledTimes(1);
+  expect(api.serverTime).toHaveBeenCalledTimes(1);
+});
+
+test.each(['add', 'edit', 'start', 'timer'])(
+  'expiry blocks %s on the reloaded belt even when background timers were delayed',
+  async (action) => {
+    jest.useFakeTimers();
+    const { session, api, scan, state, storage } = setup();
+    api.finish.mockResolvedValueOnce(mismatch);
+    await session.preview('receipt');
+    await scan(['B']);
+    await session.rescan();
+    session.add('A');
+    jest.advanceTimersByTime(10000);
+    if (action === 'timer') session.checkLoading();
+    if (action === 'add') await session.add('A');
+    if (action === 'edit') await session.edit('3', 'remove');
+    if (action === 'start') await session.start();
+    expect(state()).toMatchObject({
+      phase: 'IDLE',
+      message: expect.stringContaining('hết hạn'),
+    });
+    expect(storage.read()).toBeNull();
+    expect(api.start).toHaveBeenCalledTimes(1);
+    expect(api.finish).toHaveBeenCalledTimes(1);
+  },
+);
+
+test('the loading timer cannot cancel a scan already accepted by the server', async () => {
+  jest.useFakeTimers();
+  const { session, api, state } = setup();
+  await session.preview('receipt');
+  session.add('A');
+  await session.start();
+  jest.advanceTimersByTime(11000);
+  session.checkLoading();
+  session.readUnit('1');
+  await session.cleared('1');
+  expect(state().phase).toBe('OPEN');
+  expect(api.finish).toHaveBeenCalledTimes(1);
+});
+
+test.each(['rescan', 'add', 'resume'])(
+  'after sleep %s checks the server even when performance.now stopped',
+  async (action) => {
+    jest.useFakeTimers();
+    const { session, api, state, expires, scan, storage } = setup();
+    api.finish.mockResolvedValueOnce(mismatch);
+    await session.preview('receipt');
+    await scan(['B']);
+    if (action !== 'rescan') await session.rescan();
+    const previous = performance.now();
+    jest.setSystemTime(expires + 1000);
+    expect(performance.now()).toBe(previous);
+    api.serverTime.mockResolvedValueOnce(expires + 1000);
+    if (action === 'rescan') await session.rescan();
+    if (action === 'resume') await session.checkLoading();
+    if (action === 'add') await session.add('A');
+    expect(state()).toMatchObject({
+      phase: 'IDLE',
+      message: expect.stringContaining('hết hạn'),
+    });
+    expect(storage.read()).toBeNull();
+    expect(api.serverTime).toHaveBeenCalledTimes(1);
+  },
+);
+
+test('moving the wall clock forward alone never expires a valid QR', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, expires, scan } = setup();
+  api.finish.mockResolvedValueOnce(mismatch);
+  await session.preview('receipt');
+  await scan(['B']);
+  jest.setSystemTime(expires + 90000);
+  api.serverTime
+    .mockRejectedValueOnce(Error('offline'))
+    .mockResolvedValueOnce(expires - 2000);
+  await session.rescan();
+  expect(state().phase).toBe('MISMATCH');
+  await session.rescan();
+  session.add('A');
+  expect(state()).toMatchObject({
+    phase: 'LOADING',
+    units: [{ barcode: 'A' }],
+  });
+  expect(api.serverTime).toHaveBeenCalledTimes(2);
+});
+
+test('legacy preview accepts a valid receipt and uses the signed start time for expiry', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, expires, scan, storage } = setup();
+  api.preview.mockResolvedValueOnce({
+    order: 'order',
+    expires,
+    serverTime: undefined,
+    maxItems: 10,
+  });
+  api.finish.mockResolvedValueOnce(mismatch);
+  jest.setSystemTime(expires + 120000);
+  await session.preview('receipt');
+  expect(state().phase).toBe('LOADING');
+  await scan(['B']);
+  expect(state().phase).toBe('MISMATCH');
+  jest.advanceTimersByTime(10000);
+  await session.rescan();
+  expect(state()).toMatchObject({
+    phase: 'IDLE',
+    message: expect.stringContaining('hết hạn'),
+  });
+  expect(storage.read()).toBeNull();
+  expect(api.serverTime).not.toHaveBeenCalled();
+});
+
+test('a copied PENDING may recover first but only one tab announces that attempt', async () => {
+  const { session, api, storage, state, claim } = setup();
+  const delayed = Promise.withResolvers<typeof match>();
+  api.finish.mockReturnValueOnce(delayed.promise);
+  await session.preview('receipt');
+  session.add('A');
+  await session.start();
+  session.readUnit('1');
+  const original = session.cleared('1');
+  const copy = setup();
+  copy.storage.save(storage.read()!);
+  const replay = createExitSession(api, copy.storage, randomId, claim);
+  await replay.restore();
+  delayed.resolve(match);
+  await original;
+  expect(replay.store.getState()).toMatchObject({
+    phase: 'OPEN',
+    restored: false,
+  });
+  expect(state()).toMatchObject({ phase: 'OPEN', restored: true });
+  expect(storage.read()).toEqual(copy.storage.read());
+  expect(api.finish.mock.calls[1][0]).toMatchObject(
+    api.finish.mock.calls[0][0],
+  );
+});
+
+test('an abort after the claim read keeps PENDING for one announcement on refresh', async () => {
+  const { session, state, api, storage, claim, scan, create } = setup();
+  claim.mockImplementationOnce(async (_attempt, isCurrent) => {
+    if (!isCurrent()) return false;
+    throw Error('transaction aborted after read');
+  });
+  await session.preview('receipt');
+  await scan(['A', 'A']);
+  expect(state().phase).toBe('RETRY_FINISH');
+  const [pending] = api.finish.mock.calls[0];
+  expect(storage.read()).toEqual({ ...pending, state: 'PENDING' });
+  expect(storage.save).toHaveBeenCalledTimes(1);
+
+  const retry = create();
+  await retry.restore();
+  expect(api.finish.mock.calls[1][0]).toMatchObject(pending);
+  expect(retry.store.getState()).toMatchObject({
+    phase: 'OPEN',
+    restored: false,
+  });
+  expect(storage.read()).toEqual({ state: 'OPEN', attempt_id: match.attempt });
+
+  const restored = create();
+  await restored.restore();
+  expect(restored.store.getState()).toMatchObject({
+    phase: 'OPEN',
+    restored: true,
+  });
+  expect(api.finish).toHaveBeenCalledTimes(2);
+});
+
+test('a failed OPEN write after commit still announces once and safely replays PENDING', async () => {
+  const { session, state, storage, api, scan, create } = setup();
+  api.finish.mockImplementationOnce(async () => {
+    storage.save.mockImplementationOnce(() => {
+      throw Error('session storage unavailable');
+    });
+    return match;
+  });
+  await session.preview('receipt');
+  await scan(['A']);
+  expect(state()).toMatchObject({ phase: 'OPEN', restored: false });
+  expect(storage.read()?.state).toBe('PENDING');
+  const replay = create();
+  await replay.restore();
+  expect(replay.store.getState()).toMatchObject({
+    phase: 'OPEN',
+    restored: true,
+  });
+  expect(storage.read()).toEqual({ state: 'OPEN', attempt_id: match.attempt });
+});
+
+test('a failed shared claim leaves the original finish retryable', async () => {
+  const { session, state, api, storage, claim, scan } = setup();
+  claim.mockRejectedValueOnce(Error('temporarily unavailable'));
+  await session.preview('receipt');
+  await scan(['A']);
+  expect(state().phase).toBe('RETRY_FINISH');
+  expect(storage.read()?.state).toBe('PENDING');
+  await session.retryFinish();
+  expect(state()).toMatchObject({ phase: 'OPEN', restored: false });
+  expect(api.finish.mock.calls[0]).toEqual(api.finish.mock.calls[1]);
+});
+
+test.each([
+  [409, 'EXIT_ALREADY_CONFIRMED'],
+  [410, 'EXIT_QR_EXPIRED'],
+] as const)(
+  'the server can terminate a cached rescan with %i',
+  async (status, code) => {
+    const { session, api, state, scan, storage } = setup();
+    const checkRescan = jest
+      .fn<() => Promise<number>>()
+      .mockRejectedValueOnce(
+        new ApiError(
+          status,
+          undefined,
+          undefined,
+          new Headers({ 'X-Exit-Error': code }),
+        ),
+      );
+    api.finish.mockResolvedValueOnce({ ...mismatch, checkRescan });
+    await session.preview('receipt');
+    await scan(['B']);
+    await session.rescan();
+    expect(state().phase).toBe('IDLE');
+    expect(storage.read()).toBeNull();
+    expect(checkRescan).toHaveBeenCalledTimes(1);
+    expect(api.preview).toHaveBeenCalledTimes(1);
+    expect(api.start).toHaveBeenCalledTimes(1);
+  },
+);
+
+test('a failed eligibility check keeps the receipt until retry, including an unverified 409', async () => {
+  const { session, api, state, scan, storage } = setup();
+  const checkRescan = jest
+    .fn<() => Promise<number>>()
+    .mockRejectedValueOnce(new ApiError(503))
+    .mockRejectedValueOnce(new ApiError(409))
+    .mockImplementationOnce(async () => Date.now());
+  api.finish.mockResolvedValueOnce({ ...mismatch, checkRescan });
+  await session.preview('receipt');
+  await scan(['B']);
+  for (let i = 0; i < 2; i++) {
+    await session.rescan();
+    expect(state().phase).toBe('MISMATCH');
+    expect(storage.read()).toEqual({ state: 'RESCAN', order_id: 'order' });
+  }
+  await session.rescan();
+  expect(state()).toMatchObject({ phase: 'LOADING', units: [] });
+  expect(api.preview).toHaveBeenCalledTimes(1);
+});
+
+test.each([false, true])(
+  'lost mismatch followed by another checkout cannot reload the order (refresh=%s)',
+  async (reload) => {
+    jest.useFakeTimers();
+    const { session, api, scan, storage, create } = setup();
+    const checkRescan = jest
+      .fn<() => Promise<number>>()
+      .mockRejectedValueOnce(
+        new ApiError(
+          409,
+          undefined,
+          undefined,
+          new Headers({ 'X-Exit-Error': 'EXIT_ALREADY_CONFIRMED' }),
+        ),
+      );
+    api.finish
+      .mockRejectedValueOnce(Error('lost reply'))
+      .mockResolvedValueOnce({ ...mismatch, checkRescan });
+    await session.preview('receipt');
+    await scan(['B']);
+    expect(storage.read()?.state).toBe('PENDING');
+    const active = reload ? create() : session;
+    if (reload) {
+      session.stop();
+      await active.restore();
+    } else await jest.runOnlyPendingTimersAsync();
+    expect(api.finish.mock.calls[1][0]).toMatchObject(
+      api.finish.mock.calls[0][0],
+    );
+    expect(active.store.getState().phase).toBe('MISMATCH');
+    await active.rescan();
+    expect(active.store.getState()).toMatchObject({
+      phase: 'IDLE',
+      resume: undefined,
+      message: expect.stringContaining('đã qua cổng'),
+    });
+    expect(storage.read()).toBeNull();
+    expect(api.preview).toHaveBeenCalledTimes(1);
+    expect(api.finish).toHaveBeenCalledTimes(2);
+  },
+);
+
+test('valid recovered mismatch still asks for its own receipt after a status check', async () => {
+  const { session, api, scan, create, storage } = setup();
+  const checkRescan = jest
+    .fn<() => Promise<number>>()
+    .mockResolvedValue(Date.now());
+  api.finish
+    .mockRejectedValueOnce(new ApiError(404))
+    .mockResolvedValueOnce({ ...mismatch, checkRescan });
+  await session.preview('receipt');
+  await scan(['B']);
+  session.stop();
+  const restored = create();
+  await restored.restore();
+  await restored.rescan();
+  expect(checkRescan).toHaveBeenCalledTimes(1);
+  expect(restored.store.getState()).toMatchObject({
+    phase: 'IDLE',
+    resume: { order_id: 'order' },
+  });
+  expect(storage.read()).toEqual({ state: 'RESCAN', order_id: 'order' });
 });

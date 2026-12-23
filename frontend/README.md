@@ -41,7 +41,7 @@ Chỉ bật simulator trong môi trường phát triển. Áp dụng migration 0
 
 Chạy cùng phiên bản Go API và Expo Web để trình duyệt đọc được header `X-Exit-Max-Scan-Items` khi xác thực và bắt đầu quét. API lấy số lớn hơn giữa `EXIT_MAX_SCAN_ITEMS` và tổng số món đã mua. Mỗi món tính riêng, kể cả mã trùng. Nếu giới hạn giảm trong khi quét, xóa bớt món trên băng chuyền rồi bắt đầu lượt mới. Máy chủ quyết định thời hạn QR.
 
-Triển khai Go API trước Expo Web. Khi bắt đầu quét, trình duyệt tính thời lượng bằng `finish_by` trừ `X-Exit-Scan-Started-At`, sau đó dùng `performance.now()` để trừ thời gian đã trôi qua từ lúc gửi yêu cầu, kể cả khi tạm dừng. Nếu thiếu mốc bắt đầu hoặc thời lượng không hợp lệ, băng chuyền chưa chạy và người dùng có thể thử lại.
+Nên triển khai Go API trước Expo Web. Nếu phiên bản cũ chưa trả `X-Exit-Server-Time` khi xác thực, tab vẫn nhận hóa đơn và dùng giờ của lượt `start` đầu tiên. Trong trường hợp này, trước lượt quét đầu chỉ máy chủ kiểm tra được hạn. Header có giá trị sai định dạng vẫn bị từ chối. Khi bắt đầu quét, trình duyệt tính thời lượng bằng `finish_by` trừ `X-Exit-Scan-Started-At`, sau đó dùng `performance.now()` để trừ thời gian đã trôi qua từ lúc gửi yêu cầu, kể cả khi tạm dừng. Nếu thiếu mốc bắt đầu hoặc thời lượng không hợp lệ, băng chuyền chưa chạy và người dùng có thể thử lại.
 
 Nếu một sản phẩm có mã hoặc tên không hợp lệ, danh mục vẫn hiển thị các sản phẩm còn lại. Mã có dạng Exit QR nhưng ngày không tồn tại vẫn được coi là mã hàng nếu thỏa các điều kiện khác.
 
@@ -51,7 +51,11 @@ Nếu sau khi tải lại, máy chủ báo vượt số món, dán lại mã c�
 
 Khi hàng hóa sai lệch, tab chỉ lưu trạng thái `RESCAN` và `order_id`. Lần `preview` đầu tiên trả giờ PostgreSQL trong header `X-Exit-Server-Time`. Trình duyệt dùng `performance.now()` lúc gửi và nhận để tính khoảng thời gian QR có thể hết hạn. Mốc `X-Exit-Scan-Started-At` thu hẹp khoảng này. Vì `finish` có thể trả lại kết quả đã lưu, `checked_at` chỉ giúp xác định thời điểm hết hạn muộn nhất.
 
-Khi chọn **Quét lại hàng hóa**, tab kết thúc phiên nếu QR đã hết hạn hoặc trả về lô trống nếu QR còn hạn. Chỉ khi chưa xác định được do độ trễ, tab dùng `HEAD /exit-simulator/products` để lấy giờ PostgreSQL mới. Yêu cầu này không gửi QR, tải danh mục hay tạo lượt quét. Nếu chưa xác định được hạn sau lần kiểm tra, tab giữ màn hình sai lệch để bạn thử lại hoặc hủy phiên. Máy chủ vẫn kiểm tra hạn khi bắt đầu lượt mới.
+Khi chọn **Quét lại hàng hóa**, nếu máy chủ hỗ trợ `HEAD /exit-simulator/verify`, tab dùng token lượt quét để kiểm tra hóa đơn còn hạn và chưa qua cổng. Cả lần gửi lại `finish` cũng dùng cách kiểm tra này vì kết quả sai lệch cũ vẫn được trả nguyên vẹn sau khi tab khác đã xác nhận. Yêu cầu không gửi QR, không tạo lượt mới và không gọi lại `preview`. Khi mất mạng, tab giữ kết quả sai lệch để thử lại hoặc hủy phiên.
+
+Trong lúc tải danh mục và nạp hàng, tab kiểm tra hạn trước khi nhận món. Khi đồng hồ có thể bị tạm dừng, tab lấy lại giờ PostgreSQL qua `HEAD /exit-simulator/products`. Giờ máy khách chỉ giúp nhận biết lúc cần kiểm tra. Một lượt đã được máy chủ duyệt vẫn có thể hoàn tất sau hạn QR, trước `finish_by`.
+
+Các tab cùng nguồn và cùng vùng lưu trữ của trình duyệt dùng một giao dịch IndexedDB để thông báo mở cổng duy nhất cho mỗi `attempt_id`. Cơ sở dữ liệu này chỉ giữ mã lượt đã thông báo. Nếu tab khác đã nhận cùng kết quả thì tab hiện tại chỉ hiển thị xác nhận. Khi thao tác lưu thất bại, kiểm tra quyền lưu trữ rồi thử lại.
 
 Sau khi tải lại trang, dán mã của cùng hóa đơn hoặc chọn **Hủy phiên** để chuyển sang đơn khác. Nếu preview xác nhận đúng hóa đơn đã qua cổng hoặc hết hạn, ứng dụng xóa phiên và cho phép nhập hóa đơn mới. Dán nhầm mã của đơn khác hoặc gặp lỗi mạng vẫn giữ phiên cũ.
 
