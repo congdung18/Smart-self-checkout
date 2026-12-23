@@ -51,8 +51,8 @@ function setup(maxItems = 10) {
   };
   let serial = 0;
   const opened = new Set<string>();
-  const claim = jest.fn(async (attempt: string, save: () => boolean) => {
-    if (!save() || opened.has(attempt)) return false;
+  const claim = jest.fn(async (attempt: string, isCurrent: () => boolean) => {
+    if (!isCurrent() || opened.has(attempt)) return false;
     opened.add(attempt);
     return true;
   });
@@ -1038,6 +1038,58 @@ test('a copied PENDING may recover first but only one tab announces that attempt
   expect(api.finish.mock.calls[1][0]).toMatchObject(
     api.finish.mock.calls[0][0],
   );
+});
+
+test('an abort after the claim read keeps PENDING for one announcement on refresh', async () => {
+  const { session, state, api, storage, claim, scan, create } = setup();
+  claim.mockImplementationOnce(async (_attempt, isCurrent) => {
+    if (!isCurrent()) return false;
+    throw Error('transaction aborted after read');
+  });
+  await session.preview('receipt');
+  await scan(['A', 'A']);
+  expect(state().phase).toBe('RETRY_FINISH');
+  const [pending] = api.finish.mock.calls[0];
+  expect(storage.read()).toEqual({ ...pending, state: 'PENDING' });
+  expect(storage.save).toHaveBeenCalledTimes(1);
+
+  const retry = create();
+  await retry.restore();
+  expect(api.finish.mock.calls[1][0]).toMatchObject(pending);
+  expect(retry.store.getState()).toMatchObject({
+    phase: 'OPEN',
+    restored: false,
+  });
+  expect(storage.read()).toEqual({ state: 'OPEN', attempt_id: match.attempt });
+
+  const restored = create();
+  await restored.restore();
+  expect(restored.store.getState()).toMatchObject({
+    phase: 'OPEN',
+    restored: true,
+  });
+  expect(api.finish).toHaveBeenCalledTimes(2);
+});
+
+test('a failed OPEN write after commit still announces once and safely replays PENDING', async () => {
+  const { session, state, storage, api, scan, create } = setup();
+  api.finish.mockImplementationOnce(async () => {
+    storage.save.mockImplementationOnce(() => {
+      throw Error('session storage unavailable');
+    });
+    return match;
+  });
+  await session.preview('receipt');
+  await scan(['A']);
+  expect(state()).toMatchObject({ phase: 'OPEN', restored: false });
+  expect(storage.read()?.state).toBe('PENDING');
+  const replay = create();
+  await replay.restore();
+  expect(replay.store.getState()).toMatchObject({
+    phase: 'OPEN',
+    restored: true,
+  });
+  expect(storage.read()).toEqual({ state: 'OPEN', attempt_id: match.attempt });
 });
 
 test('a failed shared claim leaves the original finish retryable', async () => {

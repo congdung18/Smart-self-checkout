@@ -59,7 +59,7 @@ export type ExitState =
       rows: Comparison[];
       batch?: Batch;
     }
-  | { phase: 'OPEN'; attempt: string; restored: boolean };
+  | { phase: 'OPEN'; attempt: string; restored: boolean; message?: string };
 
 const storageError =
   'Không truy cập được phiên đã lưu. Hãy kiểm tra bộ nhớ trình duyệt rồi thử lại.';
@@ -485,16 +485,22 @@ export function createExitSession(
       return pause('Máy chủ trả về đơn hàng khác. Cổng vẫn đóng.');
     try {
       if (result.matched) {
-        const first = await claim(result.attempt, () => {
-          if (current() !== waiting) return false;
-          storage.save({ state: 'OPEN', attempt_id: result.attempt });
-          return true;
-        });
+        const first = await claim(result.attempt, () => current() === waiting);
         if (current() !== waiting) return;
+        let message: string | undefined;
+        try {
+          storage.save({ state: 'OPEN', attempt_id: result.attempt });
+        } catch {
+          // The shared claim already committed. Announce now: replaying the
+          // surviving PENDING entry will see the claim and suppress duplicates.
+          message =
+            'Không lưu được xác nhận trên tab này. Tải lại trang sẽ kiểm tra lại kết quả.';
+        }
         transition({
           phase: 'OPEN',
           attempt: result.attempt,
           restored: !first,
+          message,
         });
       } else {
         const rescanBatch = batch && withQrDeadline(batch, result.checkedAt);
