@@ -31,7 +31,7 @@ flowchart TD
 2. Call `POST /exit-simulator/preview`. Keep the validated QR and expiry in tab B memory for this session. Preview neither reveals purchased items nor consumes the QR.
 
 ### Workflow 6: Load the Conveyor & Scan Automatically
-1. Load `GET /exit-simulator/products`. Add units from the catalog or enter barcodes manually for inactive or unknown items. Assign each unit a local ID. Loading is independent of the receipt and does not count as scanning.
+1. Load `GET /exit-simulator/products`. Check QR expiry after loading and before adding items. Use `HEAD /exit-simulator/products` if timing is uncertain. Load units independently of the receipt, each with a local ID. Loading does not count as scanning. Accept manual barcodes for inactive or unknown items and clear input only on success.
 2. **Start conveyor** locks the non-empty batch and calls `/verify` with `action: start`, the cached QR and a fresh key. Start only after server approval. Count each unit ID once at the reader, including identical products.
 3. If a read fails, pause the belt and retry that unit after repositioning it. Never skip an unread item. Keep readable but unknown barcodes for comparison.
 4. After the last unit clears the reader, stop the belt and automatically trigger W7 once. Canceling before submission clears the batch and QR, then returns to W5.
@@ -39,11 +39,12 @@ flowchart TD
 ### Workflow 7: Compare & Confirm Exit
 1. Enter `VERIFYING`. Disable edits, cancel and restart. Before sending, save the key, signed scan token and ordered barcodes in tab B's `sessionStorage`. Submit `action: finish` to `/verify` with the same key.
 2. On timeout, 5xx or refresh, retry the saved request unchanged, even after expiry. Ignore stale responses. Keep pending data until a definitive result. On 409 or 410, stop and clear the session.
-3. For MATCH (201 or replayed 200), atomically replace the pending state with `OPEN(attempt_id)` in the same storage entry. On refresh, restore the displayed state without triggering another opening. Reset to idle for the next shopper.
+3. On `MATCH` (201 or replayed 200), claim `attempt_id` in IndexedDB before replacing `PENDING` with `OPEN(attempt_id)` in the same `sessionStorage` entry. If the transaction aborts, keep `PENDING` for retry. Only the tab that first claims the attempt announces opening. Other tabs sharing that database and page reloads show confirmation only. Reset for the next shopper.
 
 ### Workflow 8: Resolve Discrepancies & Rescan
-1. On `MISMATCH`, block exit and show the expected, scanned and missing or extra quantities per barcode. Immediately display both **Quét lại hàng hóa** and **Hủy phiên** buttons on the warning screen.
-2. **Rescan items** checks QR validity. If uncertain, call `HEAD /exit-simulator/products` without the QR. If expired, end the session. If still uncertain, keep the warning and let the shopper retry or cancel.
+1. On `MISMATCH`, save `RESCAN(order_id)` in `sessionStorage`, block exit and show the expected, scanned and missing or extra quantities per barcode. Immediately display both **Quét lại hàng hóa** and **Hủy phiên** buttons on the warning screen.
+2. **Rescan items** checks the current receipt, even after a replayed mismatch. If the finish response lists `HEAD` in `Allow`, call `HEAD /exit-simulator/verify` with the scan token. Otherwise use `HEAD /exit-simulator/products` only if expiry is uncertain.
+   - End the session if expired or already confirmed. If the check fails or remains inconclusive, keep the warning and allow retry or cancellation.
    - If valid, keep the QR, clear the belt and scan list, remove unpaid items and reload the full corrected batch. Repeat W6–W7 with a new key and no new preview. Only if refresh erased the QR, return to W5 for the same receipt. Additional payment is out of scope.
 3. **Cancel session** clears the QR, scan list and results. Return to W5. The shopper may present the same QR again while it remains valid and unused.
 
@@ -88,15 +89,16 @@ All endpoints work without an account. Preview and scan start use the signed Pha
 | :--- | :--- | :--- | :--- |
 | `GET /exit-simulator/products` | — | — | `200` `{ items: [{ barcode, name }] }` (active products sorted by barcode) |
 | `HEAD /exit-simulator/products` | — | — | `200`, no body |
+| `HEAD /exit-simulator/verify` | `Authorization: Bearer <scan_token>` | — | `200` if eligible. No body, QR or new attempt |
 | `POST /exit-simulator/preview` | — | `{ exit_qr_payload }` | `200` `{ order_id, exit_expires_at }` |
 | `POST /exit-simulator/verify` | `Idempotency-Key` | `{ action: "start", exit_qr_payload }` | `200` `{ scan_token, finish_by }` |
 | `POST /exit-simulator/verify` | `Idempotency-Key` | `{ action: "finish", scan_token, scanned_barcodes: string[] }` | `201` `{ attempt_id, order_id, checked_at, result, comparison: Row[] }` for MATCH or MISMATCH. Replay returns `200` |
 
-Successful `POST /exit-simulator/preview` and `HEAD /exit-simulator/products` responses expose `X-Exit-Server-Time` (PostgreSQL clock, RFC 3339 UTC) and set `Cache-Control: no-store`.
+Successful responses to `POST /exit-simulator/preview` and both `HEAD` requests expose `X-Exit-Server-Time` (PostgreSQL clock, RFC 3339 UTC) and set `Cache-Control: no-store`.
 
 **Row** = `{ barcode, product_name, expected, scanned, delta, status }`. Use snapshot names, then catalog names for unexpected items, or null if unknown.
 
-**Errors** use `{ error, confirmed_at? }`. Include `confirmed_at` only for an already confirmed exit.
+**Errors** use `{ error, confirmed_at? }` for GET and POST. Include `confirmed_at` only for an already confirmed exit. `HEAD` has no body. `HEAD /exit-simulator/verify` returns `X-Exit-Error` for `EXIT_ALREADY_CONFIRMED` (409) or `EXIT_QR_EXPIRED` (410).
 
 | HTTP | Error codes |
 | :--- | :--- |
