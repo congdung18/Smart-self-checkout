@@ -43,7 +43,8 @@ flowchart TD
 
 ### Workflow 8: Resolve Discrepancies & Rescan
 1. On `MISMATCH`, block exit and show the expected, scanned and missing or extra quantities per barcode. Immediately display both **Quét lại hàng hóa** and **Hủy phiên** buttons on the warning screen.
-2. **Rescan items** clears the belt and scan list but keeps the current Exit QR. Remove unpaid items and reload the full corrected batch. If the QR expired, end the session. Repeat W6–W7 with a new key and no new preview. Only if refresh erased the QR, return to W5 for the same receipt. Additional payment is out of scope.
+2. **Rescan items** checks QR validity. If uncertain, call `HEAD /exit-simulator/products` without the QR. If expired, end the session. If still uncertain, keep the warning and let the shopper retry or cancel.
+   - If valid, keep the QR, clear the belt and scan list, remove unpaid items and reload the full corrected batch. Repeat W6–W7 with a new key and no new preview. Only if refresh erased the QR, return to W5 for the same receipt. Additional payment is out of scope.
 3. **Cancel session** clears the QR, scan list and results. Return to W5. The shopper may present the same QR again while it remains valid and unused.
 
 ---
@@ -81,14 +82,17 @@ CREATE INDEX idx_exit_attempt_history
 
 ## 3. REST API Contracts (`/api/v1`)
 
-All three endpoints work without an account. Preview and scan start use the signed Phase 1 Exit QR. Both verify actions share one UUID v4 key per batch. Deduplicate finish requests only.
+All endpoints work without an account. Preview and scan start use the signed Phase 1 Exit QR. Both verify actions share one UUID v4 key per batch. Deduplicate finish requests only.
 
 | Method & Path | Required Headers | Request Body | Response |
 | :--- | :--- | :--- | :--- |
 | `GET /exit-simulator/products` | — | — | `200` `{ items: [{ barcode, name }] }` (active products sorted by barcode) |
+| `HEAD /exit-simulator/products` | — | — | `200`, no body |
 | `POST /exit-simulator/preview` | — | `{ exit_qr_payload }` | `200` `{ order_id, exit_expires_at }` |
 | `POST /exit-simulator/verify` | `Idempotency-Key` | `{ action: "start", exit_qr_payload }` | `200` `{ scan_token, finish_by }` |
 | `POST /exit-simulator/verify` | `Idempotency-Key` | `{ action: "finish", scan_token, scanned_barcodes: string[] }` | `201` `{ attempt_id, order_id, checked_at, result, comparison: Row[] }` for MATCH or MISMATCH. Replay returns `200` |
+
+Successful `POST /exit-simulator/preview` and `HEAD /exit-simulator/products` responses expose `X-Exit-Server-Time` (PostgreSQL clock, RFC 3339 UTC) and set `Cache-Control: no-store`.
 
 **Row** = `{ barcode, product_name, expected, scanned, delta, status }`. Use snapshot names, then catalog names for unexpected items, or null if unknown.
 
@@ -119,7 +123,7 @@ All three endpoints work without an account. Preview and scan start use the sign
 | Role | Primary Ownership | Core Responsibilities | Definition of Done (DoD) |
 | :--- | :--- | :--- | :--- |
 | **1. Platform / DevOps** | Infra, CI | Migration 004, demo config, migrate each CI database | Fresh install and upgrade from 003 work. Required DB tests run |
-| **2. Backend** | Go API, `docs/api-contracts.json` | Implement three endpoints, QR validation, comparison and atomic retries | Concurrent scans yield one MATCH. Phase 1 data stays intact |
+| **2. Backend** | Go API, `docs/api-contracts.json` | Implement exit simulator endpoints, QR validation, comparison and atomic retries | Concurrent scans yield one MATCH. Phase 1 data stays intact |
 | **3. Frontend** | Expo Web | Receipt copy, conveyor motion, automatic reads, pause, rescan and cancel | Shopper completes W5–W8 with one QR scan |
 | **4. QA / Simulation** | `tests/`, demo scenarios | Test belt timing, failed reads, automatic submission and DB invariants | Document passing W1–W8 with real PostgreSQL |
 
