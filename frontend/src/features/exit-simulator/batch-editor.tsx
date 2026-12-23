@@ -45,10 +45,10 @@ export function BatchEditor({
   const full = batch.units.length >= maxItems;
   const locked = full || !!checkingExpiry;
   const excess = batch.units.length - maxItems;
-  function addManual() {
+  async function addManual() {
     if (locked || !validBarcode(code)) return;
-    session.add(code);
-    setManual('');
+    if (await session.add(code))
+      setManual((value) => (value === manual ? '' : value));
   }
   return (
     <>

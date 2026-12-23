@@ -88,6 +88,26 @@ test('empty, invalid or removed units do not start the conveyor', async () => {
   expect(validBarcode('X'.repeat(64))).toBe(true);
 });
 
+test('add reports success only for a unit accepted by the active batch', async () => {
+  jest.useFakeTimers();
+  const { session, api, state, expires } = setup(1);
+  await session.preview('receipt');
+  expect(await session.add('receipt')).toBe(false);
+  jest.setSystemTime(expires + 1000);
+  const clock = Promise.withResolvers<number>();
+  api.serverTime.mockReturnValueOnce(clock.promise);
+  const pending = session.add('A');
+  expect(await session.add('A')).toBe(false);
+  session.reset();
+  await session.preview('another receipt');
+  clock.resolve(expires - 1000);
+  expect(await pending).toBe(false);
+  expect(state()).toMatchObject({ phase: 'LOADING', units: [] });
+  expect(await session.add('B')).toBe(true);
+  expect(await session.add('C')).toBe(false);
+  expect(state()).toMatchObject({ units: [{ barcode: 'B' }] });
+});
+
 test('a failed read stops at the same unit; equal barcodes and unknown items keep their order', async () => {
   const { session, api, state } = setup();
   await session.preview('receipt');

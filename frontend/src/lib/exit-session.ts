@@ -117,7 +117,10 @@ export function createExitSession(
   const blocked = () => transition({ phase: 'BLOCKED', message: storageError });
   let retryClear: { saved?: string; message?: string } | undefined;
   const load = (batch: Batch, message?: string) => {
-    if (qrStatus(batch) === 'expired') return clearSession(expiredQRMessage);
+    if (qrStatus(batch) === 'expired') {
+      clearSession(expiredQRMessage);
+      return false;
+    }
     transition({
       phase: 'LOADING',
       receipt: batch.receipt,
@@ -128,6 +131,7 @@ export function createExitSession(
       units: batch.units,
       message,
     });
+    return true;
   };
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   const retryDelaysMs = [2000, 4000, 8000];
@@ -278,21 +282,24 @@ export function createExitSession(
   }
 
   // Recheck at the point of use too. A background tab may defer timers.
-  function editBatch(change: (batch: Batch) => void) {
+  async function editBatch(change: (batch: Batch) => boolean) {
     const batch = current();
-    if (batch.phase !== 'LOADING' || batch.checkingExpiry) return;
+    if (batch.phase !== 'LOADING' || batch.checkingExpiry) return false;
     const status = qrStatus(batch);
-    if (status === 'expired') return clearSession(expiredQRMessage);
     if (status === 'valid') return change(batch);
+    if (status === 'expired') {
+      clearSession(expiredQRMessage);
+      return false;
+    }
     const waiting = { ...batch, checkingExpiry: true, message: undefined };
     transition(waiting);
-    return refreshClock(batch).then((updated) => {
-      if (current() !== waiting) return;
-      const checked = qrStatus(updated);
-      if (checked === 'expired') return clearSession(expiredQRMessage);
-      if (checked === 'uncertain') return load(updated, checkFailed);
-      change(updated);
-    });
+    const updated = await refreshClock(batch);
+    if (current() !== waiting) return false;
+    const checked = qrStatus(updated);
+    if (checked === 'valid') return change(updated);
+    if (checked === 'expired') clearSession(expiredQRMessage);
+    else load(updated, checkFailed);
+    return false;
   }
 
   function checkLoading() {
@@ -305,12 +312,17 @@ export function createExitSession(
 
   function add(input: string) {
     return editBatch((batch) => {
-      if (batch.units.length >= batch.receipt.maxItems) return load(batch);
+      if (batch.units.length >= batch.receipt.maxItems) {
+        load(batch);
+        return false;
+      }
       const barcode = input.trim();
-      if (barcode === batch.receipt.qr || !validBarcode(barcode))
-        return load(batch, 'Mã vạch không hợp lệ.');
+      if (barcode === batch.receipt.qr || !validBarcode(barcode)) {
+        load(batch, 'Mã vạch không hợp lệ.');
+        return false;
+      }
       const unit = unitFor(batch.products, barcode);
-      load({ ...batch, units: [...batch.units, unit] });
+      return load({ ...batch, units: [...batch.units, unit] });
     });
   }
 
@@ -322,7 +334,7 @@ export function createExitSession(
           : batch.units.map((unit) =>
               unit.id === id ? { ...unit, unreadable: !unit.unreadable } : unit,
             );
-      load({ ...batch, units });
+      return load({ ...batch, units });
     });
   }
 
