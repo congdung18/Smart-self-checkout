@@ -157,6 +157,12 @@ export async function requestWithHeaders(
         ...(bearer ? { Authorization: 'Bearer ' + bearer } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+    }).catch((error: unknown) => {
+      if (controller.signal.aborted)
+        throw Error('Máy chủ phản hồi quá chậm. Vui lòng thử lại.');
+      if (error instanceof TypeError)
+        throw Error('Mất kết nối đến máy chủ. Vui lòng kiểm tra mạng và thử lại.');
+      throw error;
     });
     if (!response.ok) {
       const body =

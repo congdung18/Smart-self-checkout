@@ -16,6 +16,7 @@ export function Scanner({ close }: { close: () => void }) {
   const [permission, ask] = useCameraPermissions();
   const [code, setCode] = useState('');
   const [notice, setNotice] = useState('');
+  const [cameraPaused, setCameraPaused] = useState(false);
   const [cameraError, setCameraError] = useState(false);
   const player = useAudioPlayer(require('../../assets/scan.wav'));
   const previous = useRef({ code: '', time: 0 });
@@ -30,12 +31,14 @@ export function Scanner({ close }: { close: () => void }) {
     )
       return;
     previous.current = { code: value, time };
+    setNotice('');
     void run(async () => {
       await edit(value);
       const cart = useShop.getState().session?.cart;
       if (!cart) return;
       const item = cart.items.find((entry) => entry.barcode === value);
       setCode('');
+      setCameraPaused(true);
       setNotice(
         'Đã thêm ' +
           (item?.name ?? value) +
@@ -60,7 +63,7 @@ export function Scanner({ close }: { close: () => void }) {
             facing="back"
             barcodeScannerSettings={Platform.OS === 'web' ? webBarcodeSettings : undefined}
             onMountError={() => setCameraError(true)}
-            onBarcodeScanned={notice ? undefined : ({ data }) => scan(data)}
+            onBarcodeScanned={cameraPaused ? undefined : ({ data }) => scan(data)}
           />
         ) : (
           <View className="items-center gap-4 p-5">
@@ -98,16 +101,25 @@ export function Scanner({ close }: { close: () => void }) {
         disabled={busy || !code.trim()}
         onPress={() => scan(code)}
       />
-      {!!notice && (
-        <>
-          <Text accessibilityLiveRegion="polite">{notice}</Text>
-          <Action
-            title="Quét sản phẩm tiếp theo"
-            onPress={() => setNotice('')}
-          />
-        </>
+      {!!notice && <Text accessibilityLiveRegion="polite">{notice}</Text>}
+      {cameraPaused && (
+        <Action
+          title="Quét sản phẩm tiếp theo"
+          onPress={() => {
+            setNotice('');
+            setCameraPaused(false);
+          }}
+        />
       )}
-      <Action subtle title="Xem giỏ hàng" onPress={close} />
+      <Action
+        subtle
+        title="Xem giỏ hàng"
+        disabled={busy}
+        onPress={() => {
+          useShop.setState({ error: '' });
+          close();
+        }}
+      />
     </View>
   );
 }
