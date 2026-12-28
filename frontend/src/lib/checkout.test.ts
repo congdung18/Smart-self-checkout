@@ -1,5 +1,21 @@
-import { expect, test } from '@jest/globals';
-import { acceptScan, cartFrom, orderFrom, statusFrom } from './checkout';
+import { expect, jest, test } from '@jest/globals';
+import { acceptScan, cartFrom, config, orderFrom, request, statusFrom } from './checkout';
+
+test.each(['Failed to fetch', 'Network request failed'])(
+  'shows a Vietnamese connection message for %s',
+  async (message) => {
+    const api = jest.replaceProperty(config, 'api', 'https://example.invalid');
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new TypeError(message));
+    try {
+      await expect(request('/orders/checkout', 'POST')).rejects.toThrow(
+        'Mất kết nối đến máy chủ. Vui lòng kiểm tra mạng và thử lại.',
+      );
+    } finally {
+      fetchSpy.mockRestore();
+      api.restore();
+    }
+  },
+);
 
 test('debounces repeated camera frames and accepts a different product immediately', () => {
   const previous = { code: '893', time: 1000 };
